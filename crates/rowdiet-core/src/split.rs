@@ -1,21 +1,25 @@
 //! Tolerant statement splitter. Never fails: understands PG quoting (dollar quotes, E-strings,
 //! doubled quotes, nested block comments) just enough to find top-level semicolons and 1-based
-//! line numbers. Whether a statement parses is the caller's per-statement concern — a linter must
-//! degrade loudly per statement, never abort a whole file.
+//! line numbers.
+//!
+//! Three things in a file are no statements that a migration runs: `psql` commands, the rows of a
+//! `COPY … FROM stdin`, and the half that undoes the migration.
 
 /// One top-level statement found by [`split`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawStatement {
     /// The statement text, whitespace-trimmed, terminating semicolon excluded. Comments before
-    /// the first content byte are dropped; interior comments (where ignore markers live) stay.
+    /// the first content byte are dropped; interior comments stay.
     pub text: String,
     /// 1-based line where the statement's content begins.
     pub line: u32,
+    /// A `rowdiet:ignore` comment stands in the statement, above it, or on the line where it ends.
+    pub ignored: bool,
 }
 
 /// Byte cursor with 1-based line tracking. The `skip_*` helpers each consume one lexical
-/// construct and leave the cursor just past it; all three scanners below (statements, comment
-/// markers, dollar body) walk through this one impl, so their quoting rules cannot drift apart.
+/// construct and leave the cursor just past it. All scanners below walk through this one impl, so
+/// their quoting rules cannot drift apart.
 struct Cursor<'a> {
     b: &'a [u8],
     i: usize,
@@ -58,9 +62,33 @@ impl<'a> Cursor<'a> {
     }
 
     /// Stops at the newline (counted by the caller's next bump) or at end of input.
-    fn skip_line_comment(&mut self) {
+    fn skip_line(&mut self) {
         while !self.done() && self.at() != b'\n' {
             self.i += 1;
+        }
+    }
+
+    /// The rows behind a `COPY … FROM stdin;`, with the line `\.` that ends them.
+    fn skip_copied_rows(&mut self) {
+        let end = self.b[self.i..].windows(3).position(|bytes| bytes == b"\n\\.");
+        for _ in 0..end.map_or(0, |start| start + 3) {
+            self.bump();
+        }
+    }
+
+    /// `{{ schema }}` in a template, or the rest of the line when no brace closes it there.
+    fn skip_braces(&mut self) {
+        let mut depth = 0;
+        while !self.done() && self.at() != b'\n' {
+            match self.at() {
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            self.i += 1;
+            if depth == 0 {
+                return;
+            }
         }
     }
 
@@ -123,6 +151,19 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// False when the cursor sits on neither a comment nor a quote.
+    fn skip_comment_or_quoted(&mut self) -> bool {
+        match self.at() {
+            b'-' if self.starts(b"--") => self.skip_line(),
+            b'/' if self.starts(b"/*") => self.skip_block_comment(),
+            b'\'' => self.skip_single_quoted(),
+            b'"' => self.skip_double_quoted(),
+            b'$' => return self.skip_dollar_quoted(),
+            _ => return false,
+        }
+        true
+    }
+
     /// Cursor sits on a `$`. False when it opens no tag (`$1` stays a parameter) — the caller
     /// bumps past it as plain content. An unterminated body swallows the rest of the input.
     fn skip_dollar_quoted(&mut self) -> bool {
@@ -142,97 +183,264 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Split `sql` at top-level semicolons. Never fails: comment-only stretches yield nothing, and a
-/// trailing statement without a semicolon is still returned.
+/// Split `sql` at top-level semicolons, and return the statements that run when the migration does.
+/// Never fails: comment-only stretches yield nothing, and a trailing statement without a semicolon
+/// is still returned.
 pub fn split(sql: &str) -> Vec<RawStatement> {
+    let byte_order_mark = '\u{feff}';
+    let sql = sql.strip_prefix(byte_order_mark).unwrap_or(sql);
     let mut c = Cursor::new(sql);
-    let mut out = Vec::new();
-    let mut content_start: Option<(usize, u32)> = None;
+    let mut out = Splitter::new(sql);
+    let last_rows = sql.rfind("\n\\.");
     while !c.done() {
         match c.at() {
-            b'-' if c.starts(b"--") => c.skip_line_comment(),
-            b'/' if c.starts(b"/*") => c.skip_block_comment(),
-            b';' => {
-                if let Some((start, line)) = content_start.take() {
-                    push_stmt(&mut out, &sql[start..c.i], line);
+            b'-' if c.starts(b"--") => {
+                let (start, line) = (c.i, c.line);
+                c.skip_line();
+                let comment = &sql[start..c.i];
+                if is_ignore(comment) {
+                    out.ignore(line);
+                } else {
+                    out.mark(comment, start, line);
                 }
+            }
+            b'/' if c.starts(b"/*") => {
+                let (start, line) = (c.i, c.line);
+                c.skip_block_comment();
+                if is_ignore(&sql[start..c.i]) {
+                    out.ignore(line);
+                }
+            }
+            b';' => {
+                let reads_rows = out.open.is_some_and(|(start, _)| copies_from_stdin(&sql[start..c.i]));
+                out.end_statement(c.i, c.line);
                 c.bump();
+                if reads_rows && last_rows.is_some_and(|end| c.i <= end) {
+                    c.skip_copied_rows();
+                }
+            }
+            // `\connect app`: SQL has no backslash outside of quotes.
+            b'\\' => {
+                out.end_statement(c.i, c.line);
+                c.skip_line();
             }
             w if w.is_ascii_whitespace() => c.bump(),
-            b'\'' => {
-                mark(&mut content_start, &c);
-                c.skip_single_quoted();
-            }
-            b'"' => {
-                mark(&mut content_start, &c);
-                c.skip_double_quoted();
-            }
-            b'$' => {
-                mark(&mut content_start, &c);
-                if !c.skip_dollar_quoted() {
+            _ => {
+                out.content(&c);
+                if !c.skip_comment_or_quoted() {
                     c.bump();
                 }
             }
-            _ => {
-                mark(&mut content_start, &c);
-                c.bump();
-            }
         }
     }
-    if let Some((start, line)) = content_start {
-        push_stmt(&mut out, &sql[start..], line);
-    }
-    out
+    out.end_statement(sql.len(), c.line);
+    out.statements
 }
 
-fn mark(content_start: &mut Option<(usize, u32)>, c: &Cursor) {
-    if content_start.is_none() {
-        *content_start = Some((c.i, c.line));
-    }
+/// Collects the statements, and finds the one that each `rowdiet:ignore` is about.
+struct Splitter<'a> {
+    sql: &'a str,
+    statements: Vec<RawStatement>,
+    /// Start and line of the statement being read.
+    open: Option<(usize, u32)>,
+    /// The line of the last semicolon.
+    ended_on: u32,
+    /// An ignore comment was seen for the statement being read, or for the next one.
+    ignored: bool,
+    /// What follows undoes the migration.
+    undoes: bool,
 }
 
-fn push_stmt(out: &mut Vec<RawStatement>, text: &str, line: u32) {
-    let trimmed = text.trim();
-    if !trimmed.is_empty() {
-        out.push(RawStatement {
-            text: trimmed.to_string(),
-            line,
+impl<'a> Splitter<'a> {
+    fn new(sql: &'a str) -> Self {
+        Self {
+            sql,
+            statements: Vec::new(),
+            open: None,
+            ended_on: 0,
+            ignored: false,
+            undoes: false,
+        }
+    }
+
+    fn content(&mut self, c: &Cursor) {
+        if self.open.is_none() {
+            self.open = Some((c.i, c.line));
+        }
+    }
+
+    /// An ignore comment that begins on `line`.
+    fn ignore(&mut self, line: u32) {
+        if self.undoes {
+            return;
+        }
+        match self.statements.last_mut() {
+            Some(ended) if self.open.is_none() && self.ended_on == line => ended.ignored = true,
+            _ => self.ignored = true,
+        }
+    }
+
+    /// A comment that begins one half of the file: the one that runs, or the one that undoes it. The marks
+    /// are those of goose, sql-migrate, micrate, dbmate, Play, rambler, shmig, node-pg-migrate, MyBatis
+    /// Migrations, tern and Atlas, and a handwritten `-- Up` and `-- Down`.
+    fn mark(&mut self, comment: &str, start: usize, line: u32) {
+        const UP: [&str; 6] = [
+            "+goose up",
+            "+migrate up",
+            "+micrate up",
+            "migrate:up",
+            "!ups",
+            "rambler up",
+        ];
+        const DOWN: [&str; 8] = [
+            "+goose down",
+            "+migrate down",
+            "+micrate down",
+            "migrate:down",
+            "!downs",
+            "rambler down",
+            "//@undo",
+            "create above / drop below",
+        ];
+        let text = comment.split('(').next().unwrap_or_default();
+        let text = text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '=' | ':'));
+        let text = text.to_ascii_lowercase();
+        let begins = |marks: &[&str]| marks.iter().any(|mark| text.starts_with(mark));
+        let on_its_own = self.open.is_none() && self.ended_on != line;
+        // Above all statements it is a heading, with the way back as a comment.
+        let behind_statements = self.open.is_some() || !self.statements.is_empty();
+        let names_a_part = comment.trim_end().ends_with("--");
+        let undoes = match text.as_str() {
+            "up migration" => false,
+            "migration.sql" if names_a_part => false,
+            "up" if on_its_own => false,
+            "down.sql" if names_a_part => true,
+            "down migration" if behind_statements => true,
+            "down" if behind_statements && on_its_own => true,
+            _ if begins(&UP) => false,
+            _ if begins(&DOWN) => true,
+            _ => return,
+        };
+        self.end_statement(start, line);
+        self.undoes = undoes;
+    }
+
+    fn end_statement(&mut self, end: usize, line: u32) {
+        let Some((start, first_line)) = self.open.take() else {
+            return;
+        };
+        self.ended_on = line;
+        let ignored = std::mem::take(&mut self.ignored);
+        if self.undoes {
+            return;
+        }
+        self.statements.push(RawStatement {
+            text: self.sql[start..end].trim().to_string(),
+            line: first_line,
+            ignored,
         });
     }
 }
 
-pub(crate) fn ident_byte(c: u8) -> bool {
+/// Whether a comment says `rowdiet:ignore`, alone or next to a reason. Any case and separator will do,
+/// because a mistake in it would go unnoticed.
+fn is_ignore(comment: &str) -> bool {
+    comment.to_ascii_lowercase().split("rowdiet").skip(1).any(|rest| {
+        rest.trim_start_matches([':', '-', '_', ' '])
+            .strip_prefix("ignore")
+            .is_some_and(|rest| !rest.bytes().next().is_some_and(ident_byte))
+    })
+}
+
+fn copies_from_stdin(statement: &str) -> bool {
+    let mut words = words(statement);
+    words.next().is_some_and(|word| word.eq_ignore_ascii_case("copy"))
+        && words.any(|word| word.eq_ignore_ascii_case("stdin"))
+}
+
+fn ident_byte(c: u8) -> bool {
     c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80
 }
 
-/// The first dollar-quoted body in `text` (`$tag$ … $tag$`), comment/string-aware up to the
-/// opening tag. Used to look inside `DO` blocks; None when absent or unterminated.
-pub fn dollar_quoted_body(text: &str) -> Option<&str> {
+/// The words of a statement, without the comments, commas and parentheses between them. Quotes and the
+/// braces of a template hold a word together.
+pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
+    let parts = |c: u8| c.is_ascii_whitespace() || matches!(c, b'(' | b')' | b',' | b';');
+    let mut c = Cursor::new(text);
+    std::iter::from_fn(move || {
+        while !c.done() {
+            match c.at() {
+                b'-' if c.starts(b"--") => c.skip_line(),
+                b'/' if c.starts(b"/*") => c.skip_block_comment(),
+                byte if parts(byte) => c.bump(),
+                _ => break,
+            }
+        }
+        let start = c.i;
+        while !c.done() && !parts(c.at()) && !c.starts(b"--") && !c.starts(b"/*") {
+            match c.at() {
+                b'"' => c.skip_double_quoted(),
+                b'{' => c.skip_braces(),
+                _ => c.bump(),
+            }
+        }
+        (start < c.i).then(|| &text[start..c.i])
+    })
+}
+
+/// Where each of the `words` in `text` begins. Comments and quotes are left out.
+pub(crate) fn find_words<'a>(text: &'a str, words: &'a [&str]) -> impl Iterator<Item = usize> + 'a {
+    let mut c = Cursor::new(text);
+    std::iter::from_fn(move || {
+        while !c.done() {
+            let start = c.i;
+            while !c.done() && ident_byte(c.at()) {
+                c.i += 1;
+            }
+            let word = &text[start..c.i];
+            if words.iter().any(|wanted| wanted.eq_ignore_ascii_case(word)) {
+                return Some(start);
+            }
+            if word.is_empty() && !c.skip_comment_or_quoted() {
+                c.bump();
+            }
+        }
+        None
+    })
+}
+
+/// The statements in the first dollar-quoted body of `text` (`$tag$ … $tag$`), with lines that count
+/// from the start of `text`. Used to look inside `DO` blocks; None when the body is absent or
+/// unterminated.
+pub fn split_dollar_body(text: &str) -> Option<Vec<RawStatement>> {
+    let (body, line) = dollar_quoted_body(text)?;
+    let mut statements = split(body);
+    for statement in &mut statements {
+        statement.line += line - 1;
+    }
+    Some(statements)
+}
+
+/// The body and the line on which it begins. Comment/string-aware up to the opening tag.
+fn dollar_quoted_body(text: &str) -> Option<(&str, u32)> {
     let mut c = Cursor::new(text);
     while !c.done() {
-        match c.at() {
-            b'-' if c.starts(b"--") => c.skip_line_comment(),
-            b'/' if c.starts(b"/*") => c.skip_block_comment(),
-            b'\'' => c.skip_single_quoted(),
-            b'"' => c.skip_double_quoted(),
-            b'$' => match dollar_tag_end(c.b, c.i) {
-                Some(tag_end) => {
-                    let tag = &text[c.i..tag_end];
-                    let close = text[tag_end..].find(tag)?;
-                    return Some(&text[tag_end..tag_end + close]);
-                }
-                None => c.bump(),
-            },
-            _ => c.bump(),
+        if let Some(tag_end) = dollar_tag_end(c.b, c.i) {
+            let close = text[tag_end..].find(&text[c.i..tag_end])?;
+            return Some((&text[tag_end..tag_end + close], c.line));
+        }
+        if !c.skip_comment_or_quoted() {
+            c.bump();
         }
     }
     None
 }
 
-/// `$tag$` (tag possibly empty, never starting with a digit — `$1` stays a parameter). Returns the
-/// index just past the closing `$` of the opening tag.
+/// `$tag$`, where the tag can be empty and never starts with a digit (`$1` is a parameter, and the name
+/// `a$b$c` has none). Returns the index just past the closing `$` of the opening tag.
 fn dollar_tag_end(b: &[u8], start: usize) -> Option<usize> {
-    if b.get(start + 1).is_some_and(u8::is_ascii_digit) {
+    let in_a_name = start > 0 && ident_byte(b[start - 1]);
+    if b.get(start) != Some(&b'$') || in_a_name || b.get(start + 1).is_some_and(u8::is_ascii_digit) {
         return None;
     }
     let mut j = start + 1;
@@ -240,54 +448,6 @@ fn dollar_tag_end(b: &[u8], start: usize) -> Option<usize> {
         j += 1;
     }
     if j < b.len() && b[j] == b'$' { Some(j + 1) } else { None }
-}
-
-/// 1-based lines of every occurrence of `marker` that sits inside a comment of `text` —
-/// line (`--`) or block (`/* */`, nested). String literals, dollar-quoted bodies, and quoted
-/// identifiers are skipped, so a marker in data can never count; the ignore-marker semantics
-/// are built on this.
-pub(crate) fn comment_marker_lines(text: &str, marker: &str) -> Vec<u32> {
-    // Almost no input contains the marker at all, and a plain substring miss is an order of
-    // magnitude cheaper than the quote-aware walk below — which only exists to decide whether
-    // an occurrence sits in a comment, so zero occurrences need no walk.
-    if !text.contains(marker) {
-        return Vec::new();
-    }
-    let mut c = Cursor::new(text);
-    let mut out = Vec::new();
-    while !c.done() {
-        match c.at() {
-            b'-' if c.starts(b"--") => {
-                let (start, line) = (c.i, c.line);
-                c.skip_line_comment();
-                count_marker(&text[start..c.i], marker, line, &mut out);
-            }
-            b'/' if c.starts(b"/*") => {
-                let (start, line) = (c.i, c.line);
-                c.skip_block_comment();
-                count_marker(&text[start..c.i], marker, line, &mut out);
-            }
-            b'\'' => c.skip_single_quoted(),
-            b'"' => c.skip_double_quoted(),
-            b'$' => {
-                if !c.skip_dollar_quoted() {
-                    c.bump();
-                }
-            }
-            _ => c.bump(),
-        }
-    }
-    out
-}
-
-fn count_marker(span: &str, marker: &str, at_line: u32, out: &mut Vec<u32>) {
-    let mut rel_line = 0u32;
-    let mut rest = span;
-    while let Some(pos) = rest.find(marker) {
-        rel_line += rest[..pos].matches('\n').count() as u32;
-        out.push(at_line + rel_line);
-        rest = &rest[pos + marker.len()..];
-    }
 }
 
 #[cfg(test)]

@@ -1,18 +1,16 @@
 //! Criterion benches over the real pipeline stages — split, extract, fold, layout, report,
-//! version ordering, gate — plus end-to-end `analyze_sources` on synthetic corpora built in
+//! version ordering, plus end-to-end `analyze_sources` on synthetic corpora built in
 //! code (nothing checked in, nothing private). Run `cargo bench --bench pipeline`; the
 //! extract benches also cover libpg_query when built with `--features pg-exact`.
 
 use criterion::{Criterion, Throughput};
-use rowdiet_core::layout::{Align, ColumnKind};
-use rowdiet_core::{
-    Baseline, BaselineEntry, Config, SqlSource, analyze_sources, baseline, extract, layout, split, version,
-};
+use rowdiet_core::layout::{self, ColumnKind, Offsets, Place};
+use rowdiet_core::{Config, SqlSource, Version, analyze_sources, extract, split};
 use std::fmt::Write as _;
 use std::hint::black_box;
 
 /// Column types cycled through generated tables — a realistic alignment mix (8/4/2/1-byte fixed,
-/// plain varlena, proven-short varlena).
+/// variable-length).
 const TYPES: [&str; 8] = [
     "bigint",
     "int",
@@ -144,8 +142,10 @@ fn bench_extract(c: &mut Criterion) {
         b.iter(|| extract::extract(black_box(&wide)).unwrap());
     });
     group.bench_function("alter_add", |b| b.iter(|| extract::extract(black_box(alter)).unwrap()));
-    // The preprocess probe runs on every statement; almost none needs the rewrite.
-    group.bench_function("preprocess_miss", |b| b.iter(|| extract::preprocess(black_box(&wide))));
+    // The probe runs on every statement, and almost none needs the rewrite.
+    group.bench_function("preprocess_miss", |b| {
+        b.iter(|| extract::preprocessed(black_box(&wide)));
+    });
     #[cfg(feature = "pg-exact")]
     {
         use rowdiet_core::extract_pgq;
@@ -183,84 +183,21 @@ fn bench_analyze(c: &mut Criterion) {
     group.finish();
 }
 
-fn kinds_regular(n: usize) -> Vec<ColumnKind> {
-    let cycle = [
-        ColumnKind::Fixed {
-            len: 8,
-            align: Align::Double,
-        },
-        ColumnKind::Fixed {
-            len: 4,
-            align: Align::Int,
-        },
-        ColumnKind::Fixed {
-            len: 2,
-            align: Align::Short,
-        },
-        ColumnKind::Fixed {
-            len: 1,
-            align: Align::Char,
-        },
-        ColumnKind::Varlena {
-            align: Align::Int,
-            proven_short: false,
-        },
-    ];
-    (0..n).map(|i| cycle[i % cycle.len()]).collect()
-}
-
-/// 24 fixed columns, 6 padding classes, two of them irregular (timetz, macaddr) — the shape
-/// that defeats the sort heuristic and sends `suggested_order` into the exact memoized search.
-fn kinds_irregular_24() -> Vec<ColumnKind> {
-    let cycle = [
-        ColumnKind::Fixed {
-            len: 12,
-            align: Align::Double,
-        },
-        ColumnKind::Fixed {
-            len: 8,
-            align: Align::Double,
-        },
-        ColumnKind::Fixed {
-            len: 6,
-            align: Align::Int,
-        },
-        ColumnKind::Fixed {
-            len: 4,
-            align: Align::Int,
-        },
-        ColumnKind::Fixed {
-            len: 2,
-            align: Align::Short,
-        },
-        ColumnKind::Fixed {
-            len: 1,
-            align: Align::Char,
-        },
-    ];
-    (0..24).map(|i| cycle[i % cycle.len()]).collect()
+fn kinds(n: usize) -> Vec<ColumnKind> {
+    let sql = "CREATE TABLE t (a bigint, b integer, c smallint, d boolean, e text)";
+    let analysis = analyze_sources(&[SqlSource::new("t.sql", sql)], &Config::default()).unwrap();
+    let columns = analysis.tables[0].columns.iter();
+    columns.map(|column| column.kind).cycle().take(n).collect()
 }
 
 fn bench_layout(c: &mut Criterion) {
-    let regular = kinds_regular(100);
-    let irregular = kinds_irregular_24();
-    // The DP must actually engage, or the bench silently measures the plain sort.
-    assert_ne!(
-        layout::suggested_order(&irregular),
-        {
-            let mut sorted: Vec<usize> = (0..irregular.len()).collect();
-            sorted.sort_by_key(|&i| std::cmp::Reverse(irregular[i].align().bytes()));
-            sorted
-        },
-        "irregular fixture no longer exercises the refinement search"
-    );
+    let kinds = kinds(100);
     let mut group = c.benchmark_group("layout");
-    group.bench_function("walk_100", |b| b.iter(|| layout::walk(black_box(&regular))));
-    group.bench_function("suggested_order_regular_100", |b| {
-        b.iter(|| layout::suggested_order(black_box(&regular)));
+    group.bench_function("walk_100", |b| {
+        b.iter(|| layout::walk(black_box(kinds.iter().copied()), Offsets::ROW_START));
     });
-    group.bench_function("suggested_order_irregular_24", |b| {
-        b.iter(|| layout::suggested_order(black_box(&irregular)));
+    group.bench_function("better_order_100", |b| {
+        b.iter(|| layout::better_order(black_box(&kinds), &[], Place::NewTable));
     });
     group.finish();
 }
@@ -277,35 +214,9 @@ fn bench_version(c: &mut Criterion) {
     c.bench_function("version/sort_1000", |b| {
         b.iter(|| {
             let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
-            sorted.sort_by(|a, b| version::compare(a, b));
+            sorted.sort_by_cached_key(|name| Version::of_path(name));
             sorted
         });
-    });
-}
-
-fn bench_gate(c: &mut Criterion) {
-    let analysis = analyze_sources(&many_files(500), &Config::default());
-    let entries: std::collections::BTreeMap<String, BaselineEntry> = analysis
-        .tables
-        .iter()
-        .step_by(2)
-        .map(|t| {
-            (
-                t.name.clone(),
-                BaselineEntry {
-                    bytes: t.avoidable_bytes_per_row,
-                    layout: t.layout_signature.clone(),
-                },
-            )
-        })
-        .collect();
-    let base = Baseline {
-        rowdiet: "bench".into(),
-        fail_over: 0,
-        tables: entries,
-    };
-    c.bench_function("gate/evaluate_500", |b| {
-        b.iter(|| baseline::evaluate(black_box(&analysis), Some(0), true, Some(&base)));
     });
 }
 
@@ -318,6 +229,5 @@ fn main() {
     bench_analyze(&mut c);
     bench_layout(&mut c);
     bench_version(&mut c);
-    bench_gate(&mut c);
     c.final_summary();
 }

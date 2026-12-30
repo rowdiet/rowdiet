@@ -54,13 +54,11 @@ fn verified_builtins() {
             align: Align::Char
         }
     );
-    assert!(cat().resolve(&t("timetz")).kind.irregular());
-    assert!(cat().resolve(&t("macaddr")).kind.irregular());
     assert_eq!(
         cat().resolve(&t("numeric")).kind,
         ColumnKind::Varlena {
             align: Align::Int,
-            proven_short: false
+            usual_len: None
         }
     );
     assert!(cat().resolve(&t("inet")).known);
@@ -68,35 +66,18 @@ fn verified_builtins() {
 }
 
 #[test]
-fn char_and_varchar_proven_short() {
-    assert_eq!(
-        cat().resolve(&tn("varchar", 31)).kind,
-        ColumnKind::Varlena {
-            align: Align::Int,
-            proven_short: true
-        }
-    );
-    assert_eq!(
-        cat().resolve(&tn("varchar", 32)).kind,
-        ColumnKind::Varlena {
-            align: Align::Int,
-            proven_short: false
-        }
-    );
-    assert_eq!(
-        cat().resolve(&t("varchar")).kind,
-        ColumnKind::Varlena {
-            align: Align::Int,
-            proven_short: false
-        }
-    );
-    assert_eq!(
-        cat().resolve(&tn("bpchar", 1)).kind,
-        ColumnKind::Varlena {
-            align: Align::Int,
-            proven_short: true
-        }
-    );
+fn only_a_char_has_a_usual_length() {
+    let usual_len = |t: &TypeRef| match cat().resolve(t).kind {
+        ColumnKind::Varlena { usual_len, .. } => usual_len,
+        ColumnKind::Fixed { .. } => panic!("{t:?} is a text"),
+    };
+    // What pg_column_size says on Postgres 16; char(127) needs a header of 4 bytes, which is aligned.
+    assert_eq!(usual_len(&tn("bpchar", 1)), Some(2));
+    assert_eq!(usual_len(&tn("bpchar", 3)), Some(4));
+    assert_eq!(usual_len(&tn("bpchar", 126)), Some(127));
+    assert_eq!(usual_len(&tn("bpchar", 127)), None);
+    assert_eq!(usual_len(&t("bpchar")), None);
+    assert_eq!(usual_len(&tn("varchar", 3)), None);
 }
 
 #[test]
@@ -116,29 +97,29 @@ fn arrays_follow_element_alignment() {
         cat().resolve(&arr("int8", 1)).kind,
         ColumnKind::Varlena {
             align: Align::Double,
-            proven_short: false
+            usual_len: None
         }
     );
     assert_eq!(
         cat().resolve(&arr("text", 1)).kind,
         ColumnKind::Varlena {
             align: Align::Int,
-            proven_short: false
+            usual_len: None
         }
     );
     assert_eq!(
         cat().resolve(&arr("float8", 2)).kind,
         ColumnKind::Varlena {
             align: Align::Double,
-            proven_short: false
+            usual_len: None
         }
     );
     let unknown_elem = cat().resolve(&arr("nope", 1));
     assert_eq!(
         unknown_elem.kind,
         ColumnKind::Varlena {
-            align: Align::Int,
-            proven_short: false
+            align: Align::Double,
+            usual_len: None
         }
     );
     assert!(!unknown_elem.known);
@@ -160,16 +141,39 @@ fn serial_implies_not_null() {
 }
 
 #[test]
-fn unknown_defaults_flagged() {
-    let r = cat().resolve(&t("wat_type"));
-    assert_eq!(
-        r.kind,
-        ColumnKind::Varlena {
-            align: Align::Int,
-            proven_short: false
-        }
-    );
-    assert!(!r.known);
+fn an_unknown_type_may_need_any_alignment() {
+    let mut c = cat();
+    c.define_range("no_subtype".into(), None);
+    c.define_range("odd_subtype".into(), Some(&t("wat_type")));
+    for key in ["wat_type", "no_subtype", "odd_subtype"] {
+        let r = c.resolve(&t(key));
+        assert_eq!(r.kind, UNKNOWN, "{key}");
+        assert!(!r.known, "{key}");
+    }
+}
+
+#[test]
+fn an_underscore_names_the_array_of_a_type() {
+    let mut c = cat();
+    c.define_enum("mood".to_string());
+    c.define_enum("_own".to_string());
+    for (key, kind) in [
+        ("_text", text(Align::Int)),
+        ("_int8", text(Align::Double)),
+        ("_mood", text(Align::Int)),
+        (
+            "_own",
+            ColumnKind::Fixed {
+                len: 4,
+                align: Align::Int,
+            },
+        ),
+    ] {
+        let resolved = c.resolve(&t(key));
+        assert_eq!((resolved.kind, resolved.known), (kind, true), "{key}");
+    }
+    let unknown = c.resolve(&t("_wat"));
+    assert_eq!((unknown.kind, unknown.known), (UNKNOWN, false));
 }
 
 #[test]
@@ -188,6 +192,27 @@ fn assume_specs_parse() {
             }
         )
     );
+    // The DDL names the type without its schema too, and keeps the case of a quoted name.
+    for (spelling, name) in [
+        ("ext.Foo", "foo"),
+        (" foo ", "foo"),
+        ("\"Foo\"", "Foo"),
+        ("Ext.\"Foo\"", "Foo"),
+    ] {
+        let (parsed, _) = parse_assume_spec(&format!("{spelling}=fixed:16:c")).unwrap();
+        assert_eq!(parsed, name);
+    }
+    for (names, align) in [
+        (["c", "char"], Align::Char),
+        (["s", "short"], Align::Short),
+        (["i", "int"], Align::Int),
+        (["d", "double"], Align::Double),
+    ] {
+        for name in names {
+            let spec = parse_assume_spec(&format!("x=varlena:{name}"));
+            assert_eq!(spec, Ok(("x".to_string(), AssumedKind::Varlena { align })));
+        }
+    }
     assert!(parse_assume_spec("nope").is_err());
     assert!(parse_assume_spec("x=fixed:banana:c").is_err());
     assert!(parse_assume_spec("x=varlena:z").is_err());
@@ -210,7 +235,7 @@ fn curated_extension_types_are_verified() {
             r.kind,
             ColumnKind::Varlena {
                 align: Align::Int,
-                proven_short: false
+                usual_len: None
             },
             "{key}"
         );
@@ -222,7 +247,7 @@ fn curated_extension_types_are_verified() {
             r.kind,
             ColumnKind::Varlena {
                 align: Align::Double,
-                proven_short: false
+                usual_len: None
             },
             "{key}"
         );
@@ -236,7 +261,6 @@ fn curated_extension_types_are_verified() {
             align: Align::Double
         }
     );
-    assert!(box3d.kind.irregular());
 }
 
 /// Every builtin entry, asserted against pg_type.dat facts stated independently of the source
@@ -246,10 +270,7 @@ fn curated_extension_types_are_verified() {
 #[test]
 fn builtin_table_is_pinned_entry_by_entry() {
     let fixed = |len, align| ColumnKind::Fixed { len, align };
-    let varlena = |align| ColumnKind::Varlena {
-        align,
-        proven_short: false,
-    };
+    let varlena = |align| ColumnKind::Varlena { align, usual_len: None };
     let expectations: &[(&str, ColumnKind)] = &[
         ("bool", fixed(1, Align::Char)),
         ("pgchar", fixed(1, Align::Char)),
@@ -260,7 +281,20 @@ fn builtin_table_is_pinned_entry_by_entry() {
         ("float8", fixed(8, Align::Double)),
         ("money", fixed(8, Align::Double)),
         ("oid", fixed(4, Align::Int)),
+        ("xid", fixed(4, Align::Int)),
+        ("cid", fixed(4, Align::Int)),
         ("regclass", fixed(4, Align::Int)),
+        ("regcollation", fixed(4, Align::Int)),
+        ("regconfig", fixed(4, Align::Int)),
+        ("regdictionary", fixed(4, Align::Int)),
+        ("regnamespace", fixed(4, Align::Int)),
+        ("regoper", fixed(4, Align::Int)),
+        ("regoperator", fixed(4, Align::Int)),
+        ("regproc", fixed(4, Align::Int)),
+        ("regprocedure", fixed(4, Align::Int)),
+        ("regrole", fixed(4, Align::Int)),
+        ("regtype", fixed(4, Align::Int)),
+        ("tid", fixed(6, Align::Short)),
         ("date", fixed(4, Align::Int)),
         ("time", fixed(8, Align::Double)),
         ("timetz", fixed(12, Align::Double)),
@@ -277,6 +311,7 @@ fn builtin_table_is_pinned_entry_by_entry() {
         ("line", fixed(24, Align::Double)),
         ("circle", fixed(24, Align::Double)),
         ("pg_lsn", fixed(8, Align::Double)),
+        ("xid8", fixed(8, Align::Double)),
         ("serial", fixed(4, Align::Int)),
         ("serial4", fixed(4, Align::Int)),
         ("bigserial", fixed(8, Align::Double)),
@@ -289,6 +324,10 @@ fn builtin_table_is_pinned_entry_by_entry() {
         ("bytea", varlena(Align::Int)),
         ("json", varlena(Align::Int)),
         ("jsonb", varlena(Align::Int)),
+        ("jsonpath", varlena(Align::Int)),
+        ("refcursor", varlena(Align::Int)),
+        ("int2vector", varlena(Align::Int)),
+        ("oidvector", varlena(Align::Int)),
         ("xml", varlena(Align::Int)),
         ("inet", varlena(Align::Int)),
         ("cidr", varlena(Align::Int)),
@@ -312,6 +351,8 @@ fn builtin_table_is_pinned_entry_by_entry() {
         ("tstzmultirange", varlena(Align::Double)),
         ("path", varlena(Align::Double)),
         ("polygon", varlena(Align::Double)),
+        ("pg_snapshot", varlena(Align::Double)),
+        ("txid_snapshot", varlena(Align::Double)),
         ("citext", varlena(Align::Int)),
         ("hstore", varlena(Align::Int)),
         ("vector", varlena(Align::Int)),
@@ -372,15 +413,16 @@ fn session_types() {
         c.resolve(&t("pair")).kind,
         ColumnKind::Varlena {
             align: Align::Double,
-            proven_short: false
+            usual_len: None
         }
     );
+    assert!(c.resolve(&t("pair")).known);
     c.define_range("bigrange".into(), Some(&t("int8")));
     assert_eq!(
         c.resolve(&t("bigrange")).kind,
         ColumnKind::Varlena {
             align: Align::Double,
-            proven_short: false
+            usual_len: None
         }
     );
     c.define_range("textrange".into(), Some(&t("text")));
@@ -388,15 +430,15 @@ fn session_types() {
         c.resolve(&t("textrange")).kind,
         ColumnKind::Varlena {
             align: Align::Int,
-            proven_short: false
+            usual_len: None
         }
     );
-    c.define_domain("code".into(), &tn("varchar", 20));
+    c.define_domain("code".into(), &tn("bpchar", 3));
     assert_eq!(
         c.resolve(&t("code")).kind,
         ColumnKind::Varlena {
             align: Align::Int,
-            proven_short: true
+            usual_len: Some(4)
         }
     );
     c.drop_type("status");
@@ -411,7 +453,7 @@ fn enum_array_is_int_aligned_varlena() {
         c.resolve(&arr("status", 1)).kind,
         ColumnKind::Varlena {
             align: Align::Int,
-            proven_short: false
+            usual_len: None
         }
     );
     assert!(c.resolve(&arr("status", 1)).known);

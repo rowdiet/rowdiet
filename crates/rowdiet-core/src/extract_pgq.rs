@@ -10,7 +10,7 @@
 //! unqualified (meaning unlimited).
 
 use crate::catalog::TypeRef;
-use crate::extract::{DdlOp, RawColumn, RawName};
+use crate::extract::{DdlOp, RawColumn, RawName, spelled};
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
 
@@ -21,14 +21,35 @@ use pg_query::protobuf as pb;
 ///
 /// libpg_query's parse error message; the analysis loop surfaces it as a skipped-statement note.
 pub fn extract(text: &str) -> Result<Vec<DdlOp>, String> {
-    let parsed = pg_query::parse(text).map_err(|e| e.to_string())?;
+    let parsed = pg_query::parse(text).map_err(|error| match error.to_string() {
+        // The message names each of the hundred levels.
+        message if message.ends_with("recursion limit reached") => "it is nested too deeply".to_string(),
+        message => message,
+    })?;
     let mut ops = Vec::new();
     for raw in parsed.protobuf.stmts {
-        if let Some(node) = raw.stmt.and_then(|n| n.node) {
-            ops.extend(map_statement(node));
+        match raw.stmt.and_then(|n| n.node) {
+            Some(NodeEnum::CreateSchemaStmt(schema)) => ops.extend(tables_of(schema)),
+            Some(node) => ops.extend(map_statement(node)),
+            None => {}
         }
     }
     Ok(ops)
+}
+
+/// `CREATE SCHEMA app CREATE TABLE t (…) CREATE TABLE u (…)`
+fn tables_of(schema: pb::CreateSchemaStmt) -> impl Iterator<Item = DdlOp> {
+    let elements = schema.schema_elts.into_iter().filter_map(|element| element.node);
+    elements.filter_map(move |element| {
+        let NodeEnum::CreateStmt(mut table) = element else {
+            return None;
+        };
+        let name = table.relation.as_mut()?;
+        if name.schemaname.is_empty() {
+            name.schemaname.clone_from(&schema.schemaname);
+        }
+        Some(map_create_table(&table))
+    })
 }
 
 fn map_statement(node: NodeEnum) -> Vec<DdlOp> {
@@ -65,11 +86,6 @@ fn map_statement(node: NodeEnum) -> Vec<DdlOp> {
             }],
             None => vec![DdlOp::Irrelevant],
         },
-        NodeEnum::DefineStmt(ds) if ds.kind() == pb::ObjectType::ObjectType => {
-            vec![DdlOp::CreateBase {
-                name: name_from_nodes(&ds.defnames),
-            }]
-        }
         NodeEnum::DropStmt(ds) => map_drop(&ds),
         NodeEnum::CreateTableAsStmt(ctas) => map_ctas(&ctas),
         _ => vec![DdlOp::Irrelevant],
@@ -111,7 +127,10 @@ fn map_create_table(cs: &pb::CreateStmt) -> DdlOp {
                 }
             }
             Some(NodeEnum::Constraint(c)) => pk_columns.extend(pk_keys(c)),
-            Some(NodeEnum::TableLikeClause(tlc)) => like_source = tlc.relation.as_ref().map(rangevar_name),
+            Some(NodeEnum::TableLikeClause(tlc)) => {
+                incomplete_columns |= like_source.is_some();
+                like_source = tlc.relation.as_ref().map(rangevar_name);
+            }
             _ => {}
         }
     }
@@ -137,14 +156,17 @@ fn pk_keys(c: &pb::Constraint) -> Vec<String> {
 }
 
 fn map_column(cd: &pb::ColumnDef) -> RawColumn {
-    let constrained_not_null = cd.constraints.iter().any(|n| match n.node.as_ref() {
-        Some(NodeEnum::Constraint(c)) => matches!(
-            c.contype(),
-            pb::ConstrType::ConstrNotnull | pb::ConstrType::ConstrPrimary | pb::ConstrType::ConstrIdentity
-        ),
-        _ => false,
-    });
-    let not_null = cd.is_not_null || !cd.identity.is_empty() || constrained_not_null;
+    let constrained = |types: &[pb::ConstrType]| {
+        cd.constraints.iter().any(|n| match n.node.as_ref() {
+            Some(NodeEnum::Constraint(c)) => types.contains(&c.contype()),
+            _ => false,
+        })
+    };
+    let not_null = constrained(&[
+        pb::ConstrType::ConstrNotnull,
+        pb::ConstrType::ConstrPrimary,
+        pb::ConstrType::ConstrIdentity,
+    ]);
     let type_ref = match &cd.type_name {
         Some(tn) => map_type(tn),
         None => TypeRef {
@@ -155,10 +177,11 @@ fn map_column(cd: &pb::ColumnDef) -> RawColumn {
         },
     };
     RawColumn {
-        display: cd.colname.clone(),
+        display: spelled(&cd.colname),
         key: cd.colname.clone(),
         type_ref,
         not_null,
+        generated: constrained(&[pb::ConstrType::ConstrGenerated]),
     }
 }
 
@@ -242,31 +265,37 @@ fn cmd_column_def(cmd: &pb::AlterTableCmd) -> Option<&pb::ColumnDef> {
 }
 
 fn map_rename(rs: &pb::RenameStmt) -> Vec<DdlOp> {
-    let table = rs.relation.as_ref().map(rangevar_name);
-    match (rs.rename_type(), table) {
+    match (rs.rename_type(), &rs.relation) {
         (pb::ObjectType::ObjectColumn, Some(table)) => {
             vec![DdlOp::RenameColumn {
-                table,
+                table: rangevar_name(table),
                 old: rs.subname.clone(),
                 new: rs.newname.clone(),
             }]
         }
         (pb::ObjectType::ObjectTable, Some(table)) => {
-            let new = RawName {
-                display: rs.newname.clone(),
-                key: rs.newname.clone(),
+            // The new name comes without a schema, and the table stays in its own.
+            let new = pb::RangeVar {
+                relname: rs.newname.clone(),
+                ..table.clone()
             };
-            vec![DdlOp::RenameTable { table, new }]
+            vec![DdlOp::RenameTable {
+                table: rangevar_name(table),
+                new: rangevar_name(&new),
+            }]
         }
         (pb::ObjectType::ObjectType | pb::ObjectType::ObjectDomain, _) => {
-            let Some(name) = rs.object.as_ref().and_then(|n| dropped_name(n)) else {
+            let Some(NodeEnum::List(name)) = rs.object.as_ref().and_then(|object| object.node.as_ref()) else {
                 return vec![DdlOp::Irrelevant];
             };
             let new = RawName {
                 display: rs.newname.clone(),
                 key: rs.newname.clone(),
             };
-            vec![DdlOp::RenameType { name, new }]
+            vec![DdlOp::RenameType {
+                name: name_from_nodes(&name.items),
+                new,
+            }]
         }
         _ => vec![DdlOp::Irrelevant],
     }
@@ -325,23 +354,13 @@ fn map_ctas(ctas: &pb::CreateTableAsStmt) -> Vec<DdlOp> {
 
 fn map_type(tn: &pb::TypeName) -> TypeRef {
     let parts: Vec<&str> = tn.names.iter().filter_map(string_node_ref).collect();
-    let qualified = parts.len() > 1;
     let last = parts.last().copied().unwrap_or("");
     let dims = u8::try_from(tn.array_bounds.len()).unwrap_or(u8::MAX);
-    let (key, default_char_len) = match last {
-        // The catalog name of the quoted one-byte `"char"` type is literally `char`; the keyword
-        // `char` never arrives here (the grammar maps it to pg_catalog.bpchar).
-        "char" => ("pgchar".to_string(), None),
-        // Keyword-form `char` / `character` without a length means char(1); a literal unqualified
-        // `bpchar` means unlimited.
-        "bpchar" if qualified => ("bpchar".to_string(), Some(1)),
-        other => (other.to_string(), None),
-    };
-    let char_len = if dims == 0 && matches!(key.as_str(), "varchar" | "bpchar") {
-        first_int_typmod(&tn.typmods).or(default_char_len)
-    } else {
-        None
-    };
+    // The catalog name of the quoted one-byte `"char"` type is literally `char`. The keyword `char` is a
+    // `bpchar` here, and the grammar gives it the length 1.
+    let key = if last == "char" { "pgchar" } else { last }.to_string();
+    let has_length = dims == 0 && matches!(key.as_str(), "varchar" | "bpchar");
+    let char_len = first_int_typmod(&tn.typmods).filter(|_| has_length);
     let display = render_display(&parts, &tn.typmods, dims);
     TypeRef {
         key,
@@ -362,10 +381,11 @@ fn first_int_typmod(typmods: &[pb::Node]) -> Option<u64> {
 }
 
 fn render_display(parts: &[&str], typmods: &[pb::Node], dims: u8) -> String {
-    let base = match parts {
-        ["pg_catalog", name] => (*name).to_string(),
-        _ => parts.join("."),
+    let parts = match parts {
+        ["pg_catalog", name] => &[*name],
+        _ => parts,
     };
+    let base = parts.iter().map(|part| spelled(part)).collect::<Vec<_>>().join(".");
     let mods: Vec<String> = typmods
         .iter()
         .filter_map(|n| match n.node.as_ref() {
@@ -386,13 +406,16 @@ fn render_display(parts: &[&str], typmods: &[pb::Node], dims: u8) -> String {
 
 /// Table identity keeps its qualification (the scanner already folded unquoted parts).
 fn rangevar_name(rv: &pb::RangeVar) -> RawName {
-    let (display, key) = if rv.schemaname.is_empty() {
-        (rv.relname.clone(), rv.relname.clone())
-    } else {
-        let joined = format!("{}.{}", rv.schemaname, rv.relname);
-        (joined.clone(), joined)
-    };
-    RawName { display, key }
+    let schema = Some(rv.schemaname.as_str()).filter(|schema| !schema.is_empty());
+    table_name(&schema.into_iter().chain([rv.relname.as_str()]).collect::<Vec<_>>())
+}
+
+fn table_name(parts: &[&str]) -> RawName {
+    let display: Vec<String> = parts.iter().map(|part| spelled(part)).collect();
+    RawName {
+        display: display.join("."),
+        key: parts.join("."),
+    }
 }
 
 /// Type names resolve unqualified in the catalog — last component only.
@@ -419,21 +442,9 @@ fn name_from_nodes(nodes: &[pb::Node]) -> RawName {
 
 fn dropped_name(n: &pb::Node) -> Option<RawName> {
     match n.node.as_ref()? {
-        NodeEnum::List(list) => {
-            let parts: Vec<&str> = list.items.iter().filter_map(string_node_ref).collect();
-            if parts.is_empty() {
-                return None;
-            }
-            let joined = parts.join(".");
-            Some(RawName {
-                display: joined.clone(),
-                key: joined,
-            })
-        }
-        NodeEnum::String(s) => Some(RawName {
-            display: s.sval.clone(),
-            key: s.sval.clone(),
-        }),
+        NodeEnum::List(list) => Some(table_name(
+            &list.items.iter().filter_map(string_node_ref).collect::<Vec<_>>(),
+        )),
         _ => None,
     }
 }

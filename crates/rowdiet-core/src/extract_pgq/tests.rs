@@ -89,6 +89,14 @@ fn arrays_including_the_keyword_form() {
 }
 
 #[test]
+fn types_print_as_sql_writes_them() {
+    for sql in ["wat", "\"MyType\"", "app.\"Mood\"(3)", "wat[]"] {
+        assert_eq!(col_type(sql).display, sql);
+    }
+    assert_eq!(col_type("bigint").display, "int8");
+}
+
+#[test]
 fn not_null_detection() {
     let cols = create_columns(
         "CREATE TABLE t (a int NOT NULL, b int, c uuid PRIMARY KEY, d int GENERATED ALWAYS AS IDENTITY)",
@@ -187,6 +195,30 @@ fn create_type_forms() {
         }
         other => panic!("{other:?}"),
     }
+    for kind in ["TYPE", "DOMAIN"] {
+        match one(&format!("ALTER {kind} old RENAME TO new")) {
+            DdlOp::RenameType { name, new } => assert_eq!((name.key.as_str(), new.key.as_str()), ("old", "new")),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_schema_can_come_with_its_tables() {
+    let sql = "CREATE SCHEMA app CREATE TABLE t (a int) CREATE VIEW v AS SELECT 1 CREATE TABLE app.u (LIKE t, LIKE v)";
+    let tables: Vec<(String, bool)> = extract(sql)
+        .unwrap()
+        .into_iter()
+        .map(|op| match op {
+            DdlOp::CreateTable {
+                name,
+                incomplete_columns,
+                ..
+            } => (name.key, incomplete_columns),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(tables, [("app.t".to_string(), false), ("app.u".to_string(), true)]);
 }
 
 #[test]
@@ -266,4 +298,17 @@ fn ctas_and_partition_children() {
 fn parse_error_is_loud_and_recoverable() {
     assert!(extract("CREATE TABLE t (a int").is_err());
     assert!(extract("SELECT 1").is_ok());
+}
+
+#[test]
+fn nested_queries_have_a_limit() {
+    let unions = |count: usize| {
+        extract(&format!(
+            "CREATE TABLE t AS SELECT 1{}",
+            " UNION ALL SELECT 1".repeat(count)
+        ))
+    };
+    assert!(unions(10).is_ok());
+    assert_eq!(unions(200).unwrap_err(), "it is nested too deeply");
+    assert!(extract("CREATE TABLE t (a int,)").unwrap_err().contains("syntax error"));
 }

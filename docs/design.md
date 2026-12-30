@@ -1,236 +1,284 @@
-# rowdiet design notes
+# Design notes
 
-The decisions the code embodies and the reasoning that must survive refactors.
+The decisions behind rowdiet, and the reasons that a change should keep in mind.
 
 ## Pipeline
 
 ```
-split (tolerant, hand-rolled)  →  extract (sqlparser 0.62, the ONLY AST-touching module)
-      →  fold (replay DDL over a schema model, version order)  →  layout (padding math)
-      →  report (exact | estimate tiers)  →  CLI render (text | json | github)
+series  →  split  →  extract  →  fold  →  layout  →  report  →  render
 ```
 
-- `split.rs` never fails: it understands PG quoting (dollar quotes with tags, E-string backslash
-  escapes, doubled quotes, *nested* block comments) exactly enough to find top-level semicolons
-  and 1-based line numbers. Whether a statement parses is decided per statement downstream.
-- `extract.rs` is the swappable-parser boundary. If sqlparser's gap rate ever matters on a real
-  corpus, `postgresql-cst-parser` (PG17-grammar-generated, ~190 KB gz wasm) slots in behind the
-  same `DdlOp` output. Everything after `DdlOp` is parser-agnostic.
-- Parse failure ladder: skip loudly (note) → sniff the target (`ALTER TABLE x` → mark table `x`
-  incomplete; `CREATE TABLE y` → remember `y` as a ghost so later ALTERs say "its CREATE was
-  skipped" instead of "unknown table").
-- `DO` bodies (both backends, shared path in `lib.rs`): extract the dollar-quoted body, re-split
-  it, parse each fragment from its first word-boundary CREATE/ALTER/DROP. Type-creating DDL is
-  folded (idempotency-guard pattern — a column using the type implies it exists; wrong only if
-  the guard would have *not* created it, in which case PG itself would have errored). Table DDL
-  is never folded: conditional execution is unknowable, so it becomes a `do-block` note +
-  incomplete flag. Dynamic `EXECUTE [format(]'…'` fragments get template classification: the
-  literal template is parsed with placeholders substituted (`%I`/`%s` tried as identifier and as
-  number — hash-partition `REMAINDER %s` needs the latter). `CREATE TABLE … PARTITION OF` a
-  modeled parent is layout-inert (children inherit the parent verbatim) and earns silence — this
-  covers the ubiquitous hand-rolled partition-creation loop; pg_partman's own
-  `create_parent(...)` calls contain no DDL keywords and were always silent. Dynamic DDL against
-  a concrete table becomes a targeted conditional note; placeholder-targeted or unparseable
-  templates keep the loud summary note. DML-only DO bodies are silent — same as any other DML.
-  A `rowdiet:ignore` marker inside a DO waives its scan entirely.
+- `series.rs` puts the files in the order of their versions, and leaves out those that undo a migration.
+- `split.rs` cuts a file into statements. It knows the quoting rules of Postgres (dollar quotes with
+  tags, backslash escapes in `E''` strings, doubled quotes, nested block comments), so it finds the
+  semicolons that end a statement, the line where each one starts, and its ignore comment. It never fails.
+- `extract.rs` (sqlparser) and `extract_pgq.rs` (libpg_query) turn a statement into `DdlOp`s. No other
+  module sees a syntax tree. The tests run both parsers and compare the results. A statement without the
+  words `CREATE`, `ALTER` and `DROP` changes no table and is not parsed, because a migration can hold
+  megabytes of rows.
+- `fold.rs` replays the operations over a model of the schema, and collects what each new file adds.
+- `layout.rs` places columns in a row and finds a better order.
+- `report.rs` puts the better orders into words.
+- `render.rs` prints the result, as text or as GitHub workflow commands. The CLI and the wasm module, and
+  whatever wraps them, show the same words because the core writes them. They only add the line about the
+  start, because each of them has its own setting for it.
 
-## The scenario model (what the numbers mean)
+## What is checked
 
-All row numbers are computed for the **canonical scenario**: every column non-NULL, every
-varlena stored long-form, varlena payload bytes excluded from the walk (payloads are unknowable
-from DDL and order-invariant; only headers, fixed data, and padding are counted). Proven-short
-varlenas contribute a 1-byte header, unaligned.
+The unit is what one migration file adds: a new table as it stands after the file, or the columns that
+the file appends to an existing table. Only these columns can still change places for free. Several
+statements of one file count together, because they run together.
 
-Tiers:
+**Later files count too.** A finding has to hold after its own file, and again after each later file that
+adds columns to the table or changes a type. The number and the fix describe the last state. Otherwise a fix
+could make the finished table larger. An order that was fine once stays fine, so a new migration never makes an
+older one fail.
 
-- **Exact** — table has only fixed-width columns. Padding and footprint are byte-exact
-  (fixed-width values are never toasted/compressed). Headline = MAXALIGN-rounded footprint delta;
-  `avoidable == 0` whenever the reorder doesn't cross an 8-byte rung, even if raw padding drops.
-- **Estimate** — any varlena present. Headline = scenario padding delta, labeled. Real rows
-  differ (short-form/TOAST make varlena alignment data-dependent three ways), so no guarantee is
-  claimed.
+**A later file that only drops the table or some of its columns ends no finding.** It can be a file that undoes a
+migration, under a name that rowdiet does not recognize, and then the check would lose the finding without a word.
+If the drop leaves nothing to save, the finding keeps the number and the fix that it had before. The price is small:
+in the complete histories of the projects that we measured, 4 percent of the findings are on tables or columns that
+are gone. A drop in the same file does count, because the table never holds the rows of the application.
 
-Why no middle tier: even for "fixed prefix + varlena tail preserved" the *total* delta is not
-byte-guaranteed — payload lengths shift downstream pads in both orders. There is a useful
-provable fact recorded here for a future refinement: with the tail sequence preserved, the
-realized recovery is **never negative** (induction over the walk: a running delta `D ≥ 0` before
-an item of alignment `a` becomes `D' = D + pad(x+D,a) − pad(x,a) ≥ 0`). So the current Estimate
-label is conservative, not wrong. A tempting third metric — "guaranteed padding computed over
-the fixed columns alone" — is deliberately absent: it only describes the *clustered* layout,
-while in an interleaved table a fixed column's real offset rides on the preceding varlena's
-actual length, so presenting that number as guaranteed for the as-written order would overclaim.
+**The number belongs to one edit.** Two findings on one table can share a part of their savings, for example in
+the rounding at the end of the row. Both edits together then save less than the sum.
 
-Null bitmap: present per-row when the row has a NULL, sized by table natts
-(`t_hoff 24 → 32` at 9 columns, → 40 at 73). Order-invariant, so it never changes reorder
-advice. The scenario (all non-NULL) uses `t_hoff = 24` — except after `DROP COLUMN`, where the
-bitmap is unconditionally present in new rows (dropped attributes are stored as NULL forever),
-so the scenario uses `t_hoff = null_thoff(original natts)`; see Folding semantics.
+Older files are read for the tables they leave behind, and nothing in them is reported. If the model
+gets an old table wrong, the number of a finding on added columns can be off. The fix still holds,
+because it holds for every offset at which the added columns can start.
 
-## Suggested order
+`--after <version>` says where the new files begin. A list of accepted findings would have to be
+refreshed, and a comparison with a git branch needs a checkout with that branch in it. One version gives
+the same answer on a laptop, in a shallow clone and in a unit test. It can stay where it is, because a
+migration that was fine stays fine. There is one exception. A file with an older version that merges late
+changes the table that a newer file meets, and the newer one can then fail. A later start settles that.
 
-Sort key: `(fixed=0 | varlena=1 | proven-short=2, alignment desc, irregular-last, original
-index)`. Irregulars are fixed types whose size isn't a multiple of their own alignment — exactly
-`timetz (12,d)` and `macaddr (6,i)` among built-ins (also `tid (6,s)`); putting them last in
-their group keeps every following smaller-alignment column aligned. For all-regular schemas the
-result is provably zero-padding under any NULL mask (a subsequence of a desc-aligned regular
-sequence is still one). With ≥2 irregulars in one group a sorted order can leave padding an
-interposed smaller column would absorb (two `timetz` pad 4 between; `timetz, int4, timetz` is
-zero) — when the sorted fixed block still pads, `refine_fixed_block` finds the exact scenario
-minimum with a memoized search over (alignment, len mod 8) classes × offset residue (ties prefer
-the heuristic's class order; capped at 24 fixed columns / 12 classes, falling back to the sort).
-The report never overclaims: both layouts are *computed*, never assumed, and a safety guard
-keeps the original order whenever the suggestion doesn't strictly improve the metric.
+Files with that very version count as old, because several files can share a version. Files without a
+version count as old as well, because nothing says whether they have run. A start that hides new files is an
+error:
 
-## Type catalog provenance
+- a version past the newest migration
+- files without any version
+- two folders that use the same version, because one start would hide the new files of the shorter
+  sequence
 
-`catalog.rs` marks the provenance of its built-in entries in two blocks:
+## The number: a typical row
 
-1. **Verified against `pg_type.dat`** — the ~30 core entries (including the lint-loud
-   surprises: `uuid (16,c)`, `timetz (12,d)` irregular, `macaddr (6,i)` irregular, `inet`/`cidr`
-   varlena, `numeric` varlena, `char(1)` → varlena bpchar).
-2. **Standard `pg_type.dat` values, not independently re-verified** — geometric types, `pg_lsn`,
-   `tsvector`/`tsquery`, multiranges, `tid`-family omissions. If any is ever found wrong, fix the
-   table, not the walk.
+Postgres pads a column up to its alignment, and rounds the whole row up to a multiple of 8 bytes. Padding
+in front of the last 8-byte column therefore often costs nothing: without it, the rounding would add the
+same bytes. So the number has to include the rounding. A comparison of the gaps between columns finds
+savings that the page never shows.
 
-Derived rules (all from PostgreSQL source): enum → `(4,i)`; domain → base verbatim;
-array/range/multirange → varlena, `d` iff element/subtype is `d`, else `i`; composite → `(-1,d)`;
-serial family → int type + implicit NOT NULL. `varchar(n≤31)`/`char(n≤31)` are *proven short*
-(≤ 4·31+1 = 125 B worst-case UTF-8, under the 127 B short-varlena cap) — stored unaligned.
-Bare `char` is `char(1)`; bare `varchar` is unlimited. Quoted `"char"` is the 1-byte type
-(catalog key `pgchar`).
+The size of a fixed-width column is known. A value of variable length comes in one of three forms:
 
-Unknown types: (varlena, `i`), flagged, teachable — per `CREATE TYPE`'s documented defaults
-(alignment defaults int4; varlena alignment must be ≥ 4). Never default to `d`: that fabricates
-waste. No unverified extension entries are hardcoded; the curated extension entries that do
-exist (pgvector, citext, hstore) come from their published `CREATE TYPE` definitions.
+| form | when | alignment |
+|---|---|---|
+| short, 1-byte header | up to 126 bytes | none |
+| long or compressed, 4-byte header | above that, or compressed in a wide row | 4 or 8, as the type says |
+| pointer to the TOAST table, 18 bytes | moved out of a wide row | none |
 
-## Folding semantics
+In the typical row every column has a value. Every value of variable length is in the short form, and ends
+at each offset modulo 8 with the same chance. The exception is `char(n)` with n up to 126: Postgres fills it
+up with spaces, so it counts as n + 1 bytes. `Offsets` carries the distribution as counts of eight rows, so
+all sums are whole numbers.
 
-- **Tables keep their qualification as identity**: the fold key is the full dotted name with
-  each part folded by its own quoting (`A.Things` → `a.things`, `a."Things"` → `a.Things`), so
-  same-named tables in different schemas are distinct relations. Mixed qualified/unqualified
-  references to one relation are not resolved (search_path is out of scope) — qualify
-  consistently, as migrations should anyway. **Types** are keyed by their last
-  name component (`pg_catalog.int4` resolves as `int4`; the type catalog is unqualified).
-- `ADD COLUMN` appends — physically true in Postgres. `SET DATA TYPE` edits in place (a type
-  change rewrites the table but keeps attnum order). `DROP COLUMN` removes the column from the
-  walk but keeps a dropped-slot count: Postgres retains dropped attributes (attisdropped) and
-  stores a NULL for each in every subsequent row, so the exact-tier footprint uses
-  `t_hoff = null_thoff(original natts)` once anything was dropped (pageinspect-verified:
-  10 int4 columns minus one = 72 B/row, 107 rows/page, not 64/120). Partition children inherit
-  the parent's dropped slots. Renames tracked (renaming onto an existing table is noted, never
-  silent); `DROP TABLE` removes; redefinition replaces with a note; `IF NOT EXISTS` duplicates
-  are silent no-ops.
-- `ADD PRIMARY KEY` (table-level or ALTER) forces NOT NULL on its columns; identity columns are
-  implicitly NOT NULL; serial types likewise.
-- CTAS (`CREATE TABLE … AS SELECT`) and `LIKE` clauses cannot be resolved statically → note +
-  ghost/incomplete.
-- `PARTITION OF parent`: the child inherits the parent's modeled columns verbatim (children
-  cannot add columns), including the parent's incompleteness; an out-of-set parent leaves the
-  child not modeled. Plain `INHERITS` stays incomplete (inherited-plus-own semantics
-  are not modeled).
+We loaded 287 tables that have a finding into Postgres 16, in both orders, and compared the rows on their
+pages. The tables are the layouts of real projects and random ones. The predicted saving was 6.6 bytes per
+row on average. No row that Postgres stored in the same forms got longer.
 
-## Baseline gate (brownfield adoption)
+| rows filled with | saved per row |
+|---|---|
+| short texts | 6.7 bytes |
+| lengths guessed from the column names | 5.1 bytes |
+| texts from 0 to 5,000 bytes | 4.5 bytes |
+| many NULLs | 4.2 bytes |
+| texts above 126 bytes only | 3.8 bytes |
 
-Real schemas arrive with debt, and applied tables are exactly the ones a linter cannot ask
-anyone to rewrite. The baseline file freezes that debt per table so the gate can still be strict
-about everything new. Design points, in the order they were decided:
+## The fix
 
-- **Core owns the gate.** The cross-implementation parity of table reports (native CLI, both
-  parser backends, the wasm module and everything built on it) is the project's strongest
-  correctness property; if wrappers implemented their own gate arithmetic, parity would stop
-  covering the pass/fail decision itself. `baseline::evaluate` is the single implementation;
-  wrappers only read and write the file.
-- **An entry overrides the fail-over; it never joins it.** The effective limit for a baselined
-  table is `entry.bytes`, full stop — not `max(fail_over, bytes)`, which would loosen every
-  allowance whenever the global gate is relaxed and silently break the ratchet promise.
-- **Allowances are pinned to a layout signature, not just a name.** A number-only ceiling is a
-  budget: drop 20 B/row of legacy columns, add 18 B/row of new sloppy ones, still "under
-  baseline" — while the same new columns would fail on any fresh table. Entries record
-  `{bytes, layout}` where `layout` is the ordered resolved-kind sequence (`f{len}{align}` per
-  fixed column, `v{align}` + `p` for proven-short varlena, comma-joined: `f8d,f4i,vi,vip`) —
-  exactly the inputs of the avoidable computation, so the pin expires precisely when those
-  change. Column names and nullability are excluded on purpose: renames and `SET/DROP NOT NULL`
-  do not move a single reported byte, so they must not expire an allowance. The signature is
-  stored as that readable string rather than a hash: a baseline diff then *shows* what changed,
-  and there is no hash-stability liability across releases.
-- **Appends keep the allowance alive (the prefix rule).** `ADD COLUMN` appends physically, so
-  after one the old signature survives as a comma-boundary prefix of the new one — structurally
-  distinguishable from reorders, drops, and type changes. Expiring the allowance there would
-  demand a full-table rewrite of an applied table, the very cost this tool exists to avoid; so
-  the allowance stays in force and only the appended waste can fail the gate, as
-  `grown since baseline` — actionable while the appending migration is still unapplied. All
-  non-prefix changes expire the entry (`modified since baseline`) and force a deliberate
-  re-accept. (Not every such change paid for a rewrite — `DROP COLUMN` and binary-coercible
-  type changes are metadata-only in Postgres — but each is a conscious layout edit, and
-  re-accepting is a one-line reviewed diff, so the expiry stays.)
-- **Improvements never auto-tighten.** A table now beating its allowance is reported as a
-  ratchet opportunity; recording the better number is an explicit maintenance act —
-  `--update-baseline` rewrites the whole file from the current analysis, `--accept <table>`
-  refreshes exactly one entry (the reviewable one-line diff for accepting one table's growth,
-  and the same mechanism prunes an entry once its table comes clean).
+A fixed-width column whose size is a multiple of its alignment can go to two places where it costs
+exactly its size:
 
-The gate also carries degradation: counts of skipped statements and incomplete tables ride in
-the outcome (a bytes-only gate would stay green over an unparseable migration set), and
-`fail_on_degraded` turns them into a failure — off by default so sqlparser users are not
-punished for known parser gaps, cheap to enable under pg-exact where skips should be zero.
-The degradation set is deliberately narrow: a skipped statement (a table that should be gated
-went unparsed), an incomplete table (columns only partly known), or an empty scan (a path
-matched no SQL). Notes for constructs rowdiet structurally does not gate stay loud but are not
-degradation — a `CREATE TABLE AS SELECT` (columns come from the query, so the table is a ghost,
-never gated), a temp table (no persistent storage), a dropped column (bitmap cost is modeled),
-an assumed type (a separate honesty axis), or dynamic DDL in a `DO` body. Nothing that should be
-gated passes green silently; a consumer wanting any of those to fail asserts on the specific note
-kind, and `Analysis::degraded()` exposes the same set to library adopters. The membership lives
-in one wildcard-free `NoteKind::is_degradation` match, so adding a note kind is a compile error
-until it is classified — the catch-all cannot silently miss a future kind.
-Reports and baselines key on the fold key (lowercased unless quoted), which is identical across
-parser backends; the as-written spelling is carried separately as `display`. Verdicts per
-non-ignored table: `pass`, `new_violation` (no entry, over fail-over),
-`regression` (over its allowance), `grown_since_baseline`, `modified_since_baseline`,
-`ratchet_opportunity`; entries with no matching table are listed as `orphaned`, expired-but-
-passing ones as `expired`. Ignored tables stay outside both gate and baseline.
+- **In front**, behind the leading columns whose sizes are multiples of 8. 8-byte alignment goes first,
+  then 4, then 2.
+- **At the end of the row**, with the alignments the other way round: 2, then 4, then 8.
 
-## Version ordering
+**Condition.** The widest alignment moves first. A narrower one only moves while no column that stays
+behind it needs a wider one.
 
-`version.rs`: optional `V/U/B` prefix, digit segments separated by `_` or `.` (sub-versions like
-`V1718984460_1__` sort between their base and the next version), unversioned names (Flyway
-`R__` repeatables) after all versioned, lexicographic tiebreak. Directories are walked
-recursively; ordering applies per directory. That per-directory scope is a deliberate
-divergence from Flyway, which orders by version *globally* across its locations: on a tree
-whose version numbers interleave across sibling subdirectories, rowdiet folds in a different
-order than Flyway applies. Timestamp-versioned and year-partitioned layouts are monotonic per
-directory, so they are unaffected.
+**Where the columns stand** decides which of the two places they can use:
 
-## Discovery policy
+- Columns appended to an existing table only use the end, because their first offset is unknown.
+- When a later file has added columns behind them, the end is taken. Then a new table only uses the front,
+  and appended columns keep their order.
+- A change that rowdiet cannot read may have added any column. Its place counts as a column with 8-byte
+  alignment, so only columns with that alignment move to the front of such a table.
 
-The walk (shared verbatim by the CLI and the JVM adapters — the only policy both can honor
-identically, since Gradle's input fingerprinting cannot follow links) skips dot-prefixed
-entries and does not enter symlinked directories, so a link cycle cannot collect a file once
-per traversal depth; a symlinked `.sql` file is still collected and read through its link. An
-explicitly passed root is exempt from the dot filter. A scanned path that matches no SQL files
-produces an `empty_scan` note and counts as degradation under `fail_on_degraded` — a typo'd
-migrations path must not gate green forever having analyzed nothing.
+### No row gets larger
 
-## Parser decision
+This holds for every value, form and NULL. Take the moving columns out of the row one by one, widest
+alignment first. Each one has a size `s` that is a multiple of its alignment `a`, and at that moment
+nothing behind it needs more than `a`.
 
-sqlparser-rs 0.62 is the default parser: typed AST, Apache governance,
-wasm32-unknown-unknown-clean (~400 KB gzipped, measured). Its known statement-level gaps are
-contained by the splitter. `libpg_query` (the real PG parser) was tested empirically for wasm
-shipping: it builds and runs end-to-end on `wasm32-unknown-emscripten` and on `wasm32-wasip1` +
-wasi-sdk 33 (~390 KB gzipped, runs under wasmtime and Node's WASI), with PG's sigsetjmp error
-handling working on both — but it is structurally blocked from `wasm32-unknown-unknown` (no
-libc, no setjmp/longjmp runtime), and wasm-bindgen supports no other wasm target.
+- *Each one takes `s` bytes or more with it.* Let `end(x)` be where the columns behind it end if they start
+  at `x`. A later start never gives an earlier end, and a shift by a multiple of `a` shifts the end by as
+  much. The column itself starts at `r`, which is `x` rounded up to `a`. So the row ends at
+  `end(r + s) = end(r) + s`, which is `end(x) + s` or more. Without the column it ends at `end(x)`.
+- *In front they cost exactly their sizes.* They start at a multiple of 8 and their alignments fall, so
+  there is no gap between them. They shift what stays by a multiple of every alignment in it.
+- *At the end they cost exactly their sizes, too.* Their alignments rise, so the gaps in front of them and
+  the rounding of the row add up to one rounding to 8, and every row has that one.
 
-The adopted design: the web tier ships a single Rust-linked `wasm32-wasip1` module with
-`libpg_query` behind the off-by-default `pg-exact` feature (WASI over emscripten for
-toolchain-ownership reasons: frozen ABI, pin-a-tarball toolchain, no rustc↔linker version
-pairing). sqlparser-rs remains the default parser and the native-primary path, and the
-differential oracle lives in the `pg-exact` backend's test suite. Build recipe + stub headers:
-`wasm/`.
+So the new order costs the least that these columns can cost next to the others. A NULL takes no space in any
+order, and the argument then holds for the columns that are left. `layout/tests.rs` checks the claim for
+every form with up to three columns, and for random rows with more.
 
-## Platform assumption
+### The exception
 
-64-bit Postgres: `d` alignment = 8, `MAXALIGN` = 8. The Postgres docs hedge that `d` means
-8 bytes "on many machines, but by no means all"; a 32-bit knob is deliberately out of scope for
-v1 and would be a `layout.rs` parameter, not a redesign.
+A row of about 2 kB and more can get larger. Above that size Postgres compresses values or moves them to the
+TOAST table until the row fits. A smaller row can fit earlier, keep a value that the larger row moved out, and
+so be longer on its page. In the measurement above this happened to 1 row in 1,000.
+
+### What stays in place
+
+- Columns of variable length keep their order among themselves. Which of two texts should come first
+  depends on their lengths, and the migration does not contain them.
+- `timetz` (12 bytes, aligned to 8) and `macaddr` (6 bytes, aligned to 4) stay, because they shift the
+  alignment of what follows.
+
+### Which order wins
+
+rowdiet tries every cut through the list of columns, where those before the cut go to the front and those
+behind it go to the end. Then it tries to move each column alone. The largest saving wins, then the fewest
+columns moved, then the fewest places. If there is still a choice, the first column stays first, and more
+columns go in front: when a later migration adds a column, that order keeps more of the saving.
+
+**It is a rule, so it can miss a better order.** We compared it with the best order that makes no row
+larger, for all 279,936 ways to line up seven columns of the types `boolean`, `smallint`, `integer`,
+`bigint`, `uuid` and `text`. In 94 percent there is no better one that is worth an edit. In 2 percent the
+rule misses 3 bytes or more, and never more than 4. Most often a `boolean` would fit into a gap in the
+middle of the row. In exchange a reader can check each edit by hand.
+
+**The bar is 3 bytes.** Of 4,460 tables in the migrations of open-source projects, 21 would save more than
+1.5 and less than 3 bytes. Any bar in that range gives nearly the same result, so there is no option for it.
+
+## What fails and what warns
+
+A finding gives exit code 1. A warning names a table statement that the parser could not read, a `DO` block
+without a body in dollar quotes, or a type that nobody defined. It leaves the exit code at 0, because a correct
+migration has to pass even then. Only new files warn. An unreadable `ALTER TABLE` gives no warning if its
+words show that it changes no column, for example `ATTACH PARTITION` or `OWNER TO ${owner}`. Everything else
+that limits the model is a note in the JSON output.
+
+`rowdiet:ignore` stands in the statement, above it, or behind its semicolon on the same line, and other
+comments have no effect. An ignored statement still shapes the model.
+
+An `INSERT` or `COPY` without column names fills a table by position, and an `INSERT` with `SELECT * FROM t`
+reads `t` by position. Both mix up the columns when the order changes, often without an error. So the fix names
+each one that a new migration runs after the columns were added, and the part of it that needs the names of the
+columns: the `INSERT`, the `COPY` or the `SELECT *`. An `INSERT INTO t SELECT * FROM u` needs them in both parts,
+because one table can be a copy of the other. The fix does not name a `MERGE`, a `\copy` of psql, a statement in the
+body of a function, or one that reaches the table through a view, a join or a copy, such as
+`INSERT INTO t_archive VALUES (…)`.
+
+## Folding
+
+- **A table is identified by its schema and its name**, each folded by its own quoting: `A.Things` is
+  `a.things`, and `a."Things"` is `a.Things`. Postgres folds the ASCII letters of an unquoted name, and so
+  does rowdiet. A name without a schema stands for the table in `public`, as with the default search path.
+  `SET search_path` is not followed.
+- **Types are identified by the last part of their name**, so `pg_catalog.int4` is `int4`.
+- `ADD COLUMN` appends. `SET DATA TYPE` changes a column in place. `RENAME` keeps the schema of the table.
+  One `ALTER TABLE` first drops columns, then changes types, then adds columns, whatever its written order.
+- `DROP COLUMN` keeps the slot of the column: Postgres stores a NULL for it in every later row, so each of
+  these rows has a null bitmap. The footprint of a table counts that. A partition or a `LIKE` copy is a new
+  table and starts without such slots.
+- `ADD PRIMARY KEY` makes its columns NOT NULL. Identity columns and the serial types are NOT NULL as well.
+- A table that is only partly known (`INHERITS`, a statement that could not be read, a source outside the
+  files) is marked `incomplete`. It has no footprint and no suggestion of its own. Columns that a new file
+  adds to it are checked.
+- Copies (`LIKE`), partitions and `CREATE TABLE AS` have the order of their source and are left alone.
+- A temporary table is left alone. It hides another table of its name until it is dropped, or until the
+  file ends.
+
+### DO blocks
+
+The body of a `DO` block is split and read like a file, and folded as if every statement ran. This is the
+case that matters, because a guard around a new type, table or column tests that it is missing. After the block
+the table is `incomplete`, because the block may have done nothing.
+
+Two things are not modeled, because none of 12,763 migration files needs them: the branches of an `IF … ELSE`
+count together, although only one of them runs, and a string that `EXECUTE` runs is not read.
+
+## Types
+
+`catalog.rs` holds the built-in types with the sizes and alignments of `pg_type.dat`. The rules for the
+others come from the PostgreSQL source:
+
+- An enum is 4 bytes, a domain is its base type, and `serial` is its integer type.
+- Arrays, ranges and multiranges have a variable length. They align to 8 if their element does, else to 4.
+- A composite type has a variable length and aligns to 8.
+- `char(n)`, also with n = 1, has a variable length. `"char"` in quotes is the 1-byte type.
+- `uuid` has 16 bytes and needs no alignment.
+
+A type that nobody defined counts as a text that aligns to 8. The default of `CREATE TYPE` is 4, but with 8
+the fix makes no row larger whatever the type turns out to be. The few extension types in the catalog come
+from their published `CREATE TYPE` statements.
+
+## Versions and files
+
+`version.rs` reads the numbers at the start of a file name, behind an optional `V`, `U` or `B`, separated by
+`_`, `.`, `-` or `:`. `V1718984460_1__x.sql` comes after `V1718984460__x.sql` and before the next version. A
+date can have a `T` in front of its time (`2024.01.31T10.00.00.x.sql`). As in Flyway, `2.0` is `2`. A file
+without a number uses the name of its folder (`20240101_init/migration.sql`), if the path on the command line
+has it.
+
+Projects change the way they write dates, so a date counts as one number with 17 digits:
+`2018-03-17-045712` comes after `20170820180453` and before `20190101`.
+
+The versions of all files form one sequence, because Flyway sorts across its locations. When two folders use
+the same plain number, they are separate sequences, and one folder is replayed behind the other. The tables
+stay the same, because such folders can also be the parts of one long sequence. Files without a version come
+last, in the order in which they are given.
+
+### What undoes a migration
+
+Nothing that undoes a migration is read. Its `DROP TABLE` would hide the table from later files, and what its
+`CREATE TABLE` brings back is not new. The words are `down`, `downgrade`, `undo`, `revert`, `reverse` and
+`rollback`, also in capitals, and `up`, `do` and `deploy` say the opposite. Four kinds of files undo a migration:
+
+- **A folder has such a word as its name**, also with an `s` at the end, as in `rollback/1_x.sql` and
+  `reverts/2024/1_x.sql`. If this is true of all files, they are read. So a service that is called `undo` needs a
+  run of its own.
+- **A file has the word at one end of its name**, as in `1_x.down.sql`, `1_x_rollback.sql`, `1_x/down.sql` and
+  `rollback_1_x.sql`, or it has `rollback` right behind its version, as in `1_rollback_x.sql`. It also needs a
+  forward file with the same folder and version, so `2_drop_rollback.sql` is read when it stands alone.
+- **A file has `undo`, `revert` or `down` right behind its version.** A migration can be called `1_down_payment.sql`
+  or `1_revert_x.sql` as well, and the migrations of one day often share a version. So the names have to agree,
+  too: `1_revert_x.sql` and `1_undo_x.sql` undo `1_x.sql` or `1_create_x.sql`, and `1_down_x.sql` undoes
+  `1_up_x.sql`. This is how the files of 517 public projects are called.
+- **An undo file of Flyway** begins with `U` and stands next to a `V` file with the same version. Alone it is
+  read, because refinery uses the `U` for a forward migration.
+
+A file such as `99_rollback.sql` or `57_undo.sql` is read when no other file has its version. Public projects use
+both kinds of names in both ways: for a script that takes everything back, and for the tables of an undo feature.
+
+A file can also hold both directions. The half behind a mark is left out, and `split.rs` lists the marks of the
+tools that have them, such as `-- +goose Down`. Handwritten marks count, too. A `-- Down Migration` has to
+stand behind a statement, because above all of them it is a heading.
+
+Entries that start with a dot are skipped, and links to folders are not followed, so a loop of links cannot
+bring in a file twice. Both are read when the command line names them. A link to a file is always read. The JVM
+adapters follow the same rules.
+
+## Parsers
+
+The feature `pg-exact` selects libpg_query, the parser of PostgreSQL 17. Without it a build uses sqlparser.
+The feature is on in the CLI and off in the library, because sqlparser needs no libclang and builds for
+`wasm32-unknown-unknown`. libpg_query cannot be built for that target, which has no libc and no `setjmp`. The
+website therefore runs a `wasm32-wasip1` module, and `wasm/README.md` has the recipe.
+
+## Platform
+
+64-bit Postgres, where `MAXALIGN` and the widest alignment are 8. A 32-bit variant would be a parameter of
+`layout.rs`.

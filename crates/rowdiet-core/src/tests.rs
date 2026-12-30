@@ -1,7 +1,20 @@
 use crate::*;
 
+mod findings;
+
 fn src(name: &str, sql: &str) -> SqlSource {
     SqlSource::new(name, sql)
+}
+
+const BACKENDS: &[ParserBackend] = &[
+    ParserBackend::Sqlparser,
+    #[cfg(feature = "pg-exact")]
+    ParserBackend::PgExact,
+];
+
+/// One migration, with the default configuration and parser.
+fn analyze(name: &str, sql: &str) -> Analysis {
+    analyze_sources(&[src(name, sql)], &Config::default()).unwrap()
 }
 
 #[test]
@@ -23,20 +36,18 @@ fn end_to_end_migration_series() {
         "V2__add_cols.sql",
         "ALTER TABLE orders ADD COLUMN created_at timestamptz NOT NULL, ADD COLUMN meta jsonb;",
     );
-    let analysis = analyze_sources(&[v1, v2], &Config::default());
+    let analysis = analyze_sources(&[v1, v2], &Config::default()).unwrap();
     assert_eq!(analysis.tables.len(), 1);
     let t = &analysis.tables[0];
     assert_eq!(t.natts, 6);
     assert_eq!(t.tier, Tier::Estimate);
-    assert_eq!(t.current.padding, 7);
-    assert_eq!(t.suggested.padding, 3);
-    assert_eq!(t.avoidable_bytes_per_row, 4);
+    assert_eq!(t.current.padding, 14.0);
+    assert_eq!(t.suggested.padding, 3.5);
+    assert_eq!(t.avoidable_bytes_per_row, 10.5);
     assert_eq!(
         t.suggested_order,
         vec!["id", "created_at", "status", "flag", "note", "meta"]
     );
-    assert_eq!(t.altered_in.len(), 1);
-    assert!(t.any_nullable);
     assert!(
         analysis.notes.is_empty(),
         "DML-only DO blocks are silent now: {:?}",
@@ -47,7 +58,7 @@ fn end_to_end_migration_series() {
 #[test]
 fn do_block_enum_guard_resolves_types() {
     let sql = "DO $$ BEGIN\n CREATE TYPE mood AS ENUM ('ok','bad');\nEXCEPTION WHEN duplicate_object THEN null;\nEND $$;\nCREATE TABLE t (m mood NOT NULL, id bigint NOT NULL);";
-    let analysis = analyze_sources(&[src("V1__m.sql", sql)], &Config::default());
+    let analysis = analyze("V1__m.sql", sql);
     let t = &analysis.tables[0];
     assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
     assert!(t.assumed_types.is_empty());
@@ -56,11 +67,11 @@ fn do_block_enum_guard_resolves_types() {
 }
 
 #[test]
-fn do_block_table_ddl_is_conditional_not_folded() {
+fn do_block_table_ddl_is_conditional() {
     let sql = "CREATE TABLE t (a bigint NOT NULL);\nDO $$ BEGIN\n IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 't' AND column_name = 'x') THEN\n ALTER TABLE t ADD COLUMN x int;\n END IF;\nEND $$;";
-    let analysis = analyze_sources(&[src("V1__t.sql", sql)], &Config::default());
+    let analysis = analyze("V1__t.sql", sql);
     let t = &analysis.tables[0];
-    assert_eq!(t.natts, 1, "conditional column must not be folded");
+    assert_eq!(t.natts, 2);
     assert!(t.incomplete);
     assert!(
         analysis.notes.iter().any(|n| n.kind == NoteKind::DoBlockDdl),
@@ -72,7 +83,7 @@ fn do_block_table_ddl_is_conditional_not_folded() {
 #[test]
 fn renamed_type_resolves_under_new_name() {
     let sql = "CREATE TYPE subject AS ENUM ('a','b');\nALTER TYPE subject RENAME TO run_subject;\nCREATE TABLE t (s run_subject NOT NULL, id bigint NOT NULL);";
-    let analysis = analyze_sources(&[src("V1__r.sql", sql)], &Config::default());
+    let analysis = analyze("V1__r.sql", sql);
     let t = &analysis.tables[0];
     assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
     assert!(t.assumed_types.is_empty());
@@ -80,88 +91,36 @@ fn renamed_type_resolves_under_new_name() {
 }
 
 #[test]
-fn dynamic_sql_in_do_is_flagged() {
-    let sql = "DO $x$ BEGIN\n EXECUTE format('ALTER TABLE %I ADD COLUMN y int', tbl);\nEND $x$;";
-    let analysis = analyze_sources(&[src("V1__d.sql", sql)], &Config::default());
-    assert_eq!(analysis.notes.len(), 1);
-    assert_eq!(analysis.notes[0].kind, NoteKind::DoBlockDdl);
-    assert!(analysis.notes[0].detail.contains("not statically analyzable"));
-}
-
-#[test]
-fn dynamic_partition_loop_is_layout_inert() {
-    let sql = "CREATE TABLE chunk (a bigint NOT NULL, b boolean NOT NULL) PARTITION BY HASH (a);\nDO $$ BEGIN\n FOR r IN 0..15 LOOP\n EXECUTE format('CREATE TABLE chunk_p%s PARTITION OF chunk FOR VALUES WITH (MODULUS 16, REMAINDER %s)', r, r);\n END LOOP;\nEND $$;";
-    let analysis = analyze_sources(&[src("V1__c.sql", sql)], &Config::default());
-    assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
-    assert_eq!(analysis.tables.len(), 1);
-}
-
-#[test]
-fn dynamic_partition_with_ident_placeholder_name() {
-    let sql = "CREATE TABLE evt (a bigint NOT NULL) PARTITION BY RANGE (a);\nDO $$ BEGIN\n EXECUTE format('CREATE TABLE %I PARTITION OF evt FOR VALUES FROM (1) TO (2)', name);\nEND $$;";
-    let analysis = analyze_sources(&[src("V1__e.sql", sql)], &Config::default());
-    assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
-}
-
-#[test]
-fn dynamic_partition_of_unknown_parent_stays_flagged() {
-    let sql = "DO $$ BEGIN\n EXECUTE format('CREATE TABLE p%s PARTITION OF elsewhere FOR VALUES WITH (MODULUS 4, REMAINDER %s)', i, i);\nEND $$;";
-    let analysis = analyze_sources(&[src("V1__u.sql", sql)], &Config::default());
-    assert_eq!(analysis.notes.len(), 1);
-    assert_eq!(analysis.notes[0].kind, NoteKind::DoBlockDdl);
-}
-
-#[test]
-fn dynamic_alter_with_concrete_target_notes_that_table() {
-    let sql = "CREATE TABLE payments (id bigint NOT NULL);\nDO $$ BEGIN\n EXECUTE format('ALTER TABLE payments ADD COLUMN %I int', col);\nEND $$;";
-    let analysis = analyze_sources(&[src("V1__pay.sql", sql)], &Config::default());
-    assert!(analysis.tables[0].incomplete);
-    assert_eq!(analysis.notes.len(), 1);
-    assert!(analysis.notes[0].detail.contains("payments"), "{:?}", analysis.notes);
-}
-
-#[test]
 fn ignore_marker_waives_do_scanning() {
     let sql = "DO $x$ BEGIN -- rowdiet:ignore\n EXECUTE format('CREATE TABLE p%s PARTITION OF t', i);\nEND $x$;";
-    let analysis = analyze_sources(&[src("V1__p.sql", sql)], &Config::default());
+    let analysis = analyze("V1__p.sql", sql);
     assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
 }
 
 #[test]
 fn exact_tier_footprint_and_rows_per_page() {
     let sql = "CREATE TABLE m (a int NOT NULL, b bigint NOT NULL, c int NOT NULL, d bigint NOT NULL);";
-    let analysis = analyze_sources(&[src("V1__m.sql", sql)], &Config::default());
+    let analysis = analyze("V1__m.sql", sql);
     let t = &analysis.tables[0];
     assert_eq!(t.tier, Tier::Exact);
     assert_eq!(t.current.footprint, Some(56));
     assert_eq!(t.suggested.footprint, Some(48));
-    assert_eq!(t.avoidable_bytes_per_row, 8);
+    assert_eq!(t.avoidable_bytes_per_row, 8.0);
     assert_eq!(t.current.rows_per_page, Some(136));
     assert_eq!(t.suggested.rows_per_page, Some(157));
-    assert!(!t.any_nullable);
-}
-
-#[test]
-fn rung_not_crossed_reports_zero_avoidable() {
-    let sql = "CREATE TABLE t (flag boolean NOT NULL, a bigint NOT NULL, b timestamptz NOT NULL);";
-    let analysis = analyze_sources(&[src("V1__t.sql", sql)], &Config::default());
-    let t = &analysis.tables[0];
-    assert_eq!(t.current.padding, 7);
-    assert_eq!(t.avoidable_bytes_per_row, 0);
-    assert_eq!(t.suggested_order, vec!["flag", "a", "b"]);
 }
 
 #[test]
 fn ignore_marker_flags_table() {
     let sql = "CREATE TABLE noisy ( -- rowdiet:ignore\n a boolean, b bigint);";
-    let analysis = analyze_sources(&[src("V1__n.sql", sql)], &Config::default());
+    let analysis = analyze("V1__n.sql", sql);
     assert!(analysis.tables[0].ignored);
 }
 
 #[test]
 fn unknown_type_assumed_and_teachable() {
     let sql = "CREATE TABLE t (v wat_type(768), id bigint NOT NULL);";
-    let analysis = analyze_sources(&[src("V1__v.sql", sql)], &Config::default());
+    let analysis = analyze("V1__v.sql", sql);
     let t = &analysis.tables[0];
     assert_eq!(t.assumed_types, vec!["wat_type(768)"]);
     assert!(analysis.notes.iter().any(|n| n.kind == NoteKind::UnknownType));
@@ -169,7 +128,7 @@ fn unknown_type_assumed_and_teachable() {
     config
         .assume
         .insert("wat_type".into(), AssumedKind::Varlena { align: Align::Double });
-    let taught = analyze_sources(&[src("V1__v.sql", sql)], &config);
+    let taught = analyze_sources(&[src("V1__v.sql", sql)], &config).unwrap();
     assert!(taught.tables[0].assumed_types.is_empty());
     assert!(taught.notes.is_empty());
 }
@@ -177,53 +136,21 @@ fn unknown_type_assumed_and_teachable() {
 #[test]
 fn pgvector_columns_resolve_verified() {
     let sql = "CREATE TABLE emb (id bigint NOT NULL, v vector(768) NOT NULL);";
-    let analysis = analyze_sources(&[src("V1__emb.sql", sql)], &Config::default());
+    let analysis = analyze("V1__emb.sql", sql);
     let t = &analysis.tables[0];
     assert!(t.assumed_types.is_empty());
     assert!(analysis.notes.is_empty());
     assert_eq!(t.tier, Tier::Estimate);
-    assert_eq!(t.avoidable_bytes_per_row, 0);
+    assert_eq!(t.avoidable_bytes_per_row, 0.0);
 }
 
 #[test]
 fn serial_primary_key_table_already_optimal() {
     let sql = "CREATE TABLE s (id bigserial PRIMARY KEY, active boolean NOT NULL);";
-    let analysis = analyze_sources(&[src("V1__s.sql", sql)], &Config::default());
+    let analysis = analyze("V1__s.sql", sql);
     let t = &analysis.tables[0];
     assert_eq!(t.tier, Tier::Exact);
-    assert_eq!(t.avoidable_bytes_per_row, 0);
-    assert!(!t.any_nullable);
-}
-
-#[test]
-fn origins_track_source_and_line() {
-    let sql = "-- header\nCREATE TABLE a (x int);\nCREATE TABLE b (y bigint, z boolean);";
-    let analysis = analyze_sources(&[src("V1__ab.sql", sql)], &Config::default());
-    assert_eq!(
-        analysis.tables[0].origin,
-        Origin {
-            source: "V1__ab.sql".into(),
-            line: 2
-        }
-    );
-    assert_eq!(
-        analysis.tables[1].origin,
-        Origin {
-            source: "V1__ab.sql".into(),
-            line: 3
-        }
-    );
-}
-
-#[cfg(feature = "serde")]
-#[test]
-fn analysis_serializes() {
-    let analysis = analyze_sources(
-        &[src("V1__x.sql", "CREATE TABLE t (a boolean, b bigint);")],
-        &Config::default(),
-    );
-    let json = serde_json::to_string(&analysis).unwrap();
-    assert!(json.contains("\"avoidable_bytes_per_row\""));
+    assert_eq!(t.avoidable_bytes_per_row, 0.0);
 }
 
 /// The pg-exact backend doubles as the differential oracle: both parsers must produce the same
@@ -267,6 +194,10 @@ mod differential {
         "DROP TABLE IF EXISTS a, b",
         "DROP TYPE status",
         "ALTER TYPE status RENAME TO status_v2",
+        "ALTER TYPE public.status RENAME TO status_v2",
+        "CREATE TABLE g (a int, b int NOT NULL GENERATED ALWAYS AS (a + 1) STORED)",
+        "ALTER TABLE g ADD COLUMN c bigint GENERATED ALWAYS AS (a * 2) STORED",
+        "CREATE TABLE copy (flag boolean, LIKE app.Base)",
         "CREATE INDEX i ON t (a)",
         "CREATE TABLE part_parent (a int NOT NULL, b bigint NOT NULL) PARTITION BY RANGE (a)",
         "CREATE TABLE part_child PARTITION OF part_parent FOR VALUES FROM (1) TO (10)",
@@ -294,6 +225,7 @@ mod differential {
             key: c.key,
             type_ref: norm_type(c.type_ref),
             not_null: c.not_null,
+            generated: c.generated,
         }
     }
 
@@ -371,7 +303,6 @@ mod differential {
                 name: norm_name(name),
                 subtype: subtype.map(norm_type),
             },
-            DdlOp::CreateBase { name } => DdlOp::CreateBase { name: norm_name(name) },
             DdlOp::CreateDomain { name, base } => DdlOp::CreateDomain {
                 name: norm_name(name),
                 base: norm_type(base),
@@ -390,7 +321,7 @@ mod differential {
     #[test]
     fn backends_agree_on_extracted_ops() {
         for sql in CORPUS {
-            let via_sqlparser: Vec<DdlOp> = extract::extract(&extract::preprocess(sql))
+            let via_sqlparser: Vec<DdlOp> = extract::extract(&extract::preprocessed(sql))
                 .expect(sql)
                 .into_iter()
                 .map(norm)
@@ -411,7 +342,8 @@ mod differential {
                     sql: sql.into(),
                 }],
                 &Config::default(),
-            );
+            )
+            .unwrap();
             let child = &analysis.tables[1];
             assert_eq!(child.name, "evt_1");
             assert_eq!(child.natts, 2, "{backend:?}");
@@ -435,9 +367,10 @@ mod differential {
                     sql: sql.into(),
                 }],
                 &Config::default(),
-            );
+            )
+            .unwrap();
             let t = &analysis.tables[0];
-            assert_eq!(t.natts, 2, "{backend:?}");
+            assert_eq!(t.natts, 3, "{backend:?}");
             assert!(t.assumed_types.is_empty(), "{backend:?}");
             assert!(t.incomplete, "{backend:?}");
             assert_eq!(analysis.notes.len(), 1, "{backend:?}: {:?}", analysis.notes);
@@ -456,8 +389,10 @@ mod differential {
                 sql: "ALTER TABLE orders ADD COLUMN created_at timestamptz NOT NULL, ADD COLUMN meta jsonb;".into(),
             },
         ];
-        let a = analyze_sources_with(ParserBackend::Sqlparser, &sources, &Config::default());
-        let b = analyze_sources_with(ParserBackend::PgExact, &sources, &Config::default());
+        let a = analyze_sources_with(ParserBackend::Sqlparser, &sources, &Config::default()).unwrap();
+        let b = analyze_sources_with(ParserBackend::PgExact, &sources, &Config::default()).unwrap();
+        assert!(!a.findings.is_empty());
+        assert_eq!(a.findings, b.findings);
         assert_eq!(a.tables.len(), b.tables.len());
         for (x, y) in a.tables.iter().zip(&b.tables) {
             assert_eq!(x.name, y.name);
@@ -467,89 +402,8 @@ mod differential {
             assert_eq!(x.suggested.padding, y.suggested.padding);
             assert_eq!(x.avoidable_bytes_per_row, y.avoidable_bytes_per_row);
             assert_eq!(x.suggested_order, y.suggested_order);
-            assert_eq!(x.any_nullable, y.any_nullable);
         }
     }
-}
-
-/// Focused unit tests for the dynamic-template machinery. These functions run on hostile input
-/// (arbitrary plpgsql fragments), and their boundary arithmetic was the largest surviving-mutant
-/// cluster in the first cargo-mutants campaign — happy-path DO tests never pinned the edges.
-mod dynamic_template_units {
-    use crate::{execute_template, find_ddl_keyword, substitute_format};
-
-    #[test]
-    fn execute_template_extracts_and_unescapes() {
-        let t = execute_template("EXECUTE format('CREATE TABLE %I (id int)', name);").unwrap();
-        assert_eq!(t, "CREATE TABLE %I (id int)");
-        let doubled = execute_template("EXECUTE 'it''s %I';").unwrap();
-        assert_eq!(doubled, "it's %I");
-    }
-
-    #[test]
-    fn execute_template_rejects_missing_or_unterminated_literals() {
-        assert_eq!(execute_template("EXECUTE make_sql(tbl);"), None);
-        assert_eq!(execute_template("EXECUTE 'unterminated"), None);
-        assert_eq!(execute_template("EXECUTE 'trailing escape''"), None);
-        // `execute` must stand alone as a word — an identifier containing it is not the keyword.
-        assert_eq!(execute_template("SELECT reexecute('CREATE TABLE x');"), None);
-        assert_eq!(execute_template("SELECT executed('CREATE TABLE x');"), None);
-    }
-
-    #[test]
-    fn substitute_format_handles_every_placeholder_form() {
-        assert_eq!(
-            substitute_format("CREATE TABLE %I (n %s)", "tok"),
-            "CREATE TABLE tok (n tok)"
-        );
-        assert_eq!(substitute_format("%1$I keeps %2$s order", "t"), "t keeps t order");
-        assert_eq!(substitute_format("DEFAULT %L", "t"), "DEFAULT '0'");
-        assert_eq!(substitute_format("100%% done", "t"), "100% done");
-        // Unknown verbs and a trailing bare % pass through untouched.
-        assert_eq!(substitute_format("%x %", "t"), "%x %");
-        // A digit run without `$` is not positional syntax; nothing is substituted.
-        assert_eq!(substitute_format("%42", "t"), "%42");
-        // A digitless `$` is not positional syntax, and `%%` collapses only immediately after
-        // the `%` — digits in between make both literal.
-        assert_eq!(substitute_format("%$I", "t"), "%$I");
-        assert_eq!(substitute_format("%4%", "t"), "%4%");
-        // Multi-byte characters around placeholders survive byte-exact. The adjacent-placeholder
-        // cases matter: a wrong char-width only misbehaves when a placeholder sits inside the
-        // mis-sliced span (verbatim spans copy correctly at any claimed width).
-        assert_eq!(substitute_format("héllo %I wörld", "t"), "héllo t wörld");
-        assert_eq!(substitute_format("é%s!", "t"), "ét!");
-        assert_eq!(substitute_format("€%s!", "t"), "€t!");
-        assert_eq!(substitute_format("𝄞%s𝄞", "t"), "𝄞t𝄞");
-    }
-
-    #[test]
-    fn find_ddl_keyword_respects_word_boundaries() {
-        assert_eq!(find_ddl_keyword("create table t"), Some(0));
-        assert_eq!(find_ddl_keyword("IF done THEN ALTER TABLE t"), Some(13));
-        assert_eq!(find_ddl_keyword("procreate() drop x"), Some(12));
-        assert_eq!(find_ddl_keyword("procreated alterations dropped"), None);
-        assert_eq!(find_ddl_keyword("nothing here"), None);
-    }
-}
-
-#[test]
-fn do_block_counts_directly_unanalyzable_fragments() {
-    // Fragments with a DDL keyword that neither parse nor yield an EXECUTE template take the
-    // direct Unanalyzable arm — distinct from the dynamic-dispatch fallthrough, and previously
-    // reachable by no test (both `+=` mutants on its counter survived).
-    let sql = r"
-        DO $$ BEGIN
-            EXECUTE 'CREATE ' || kind || ' whatever';
-            EXECUTE 'ALTER ' || kind || ' whatever';
-        END $$;
-    ";
-    let analysis = analyze_sources(&[src("V1__dyn.sql", sql)], &Config::default());
-    let note = analysis
-        .notes
-        .iter()
-        .find(|n| n.detail.contains("not statically analyzable"))
-        .expect("summary note");
-    assert!(note.detail.contains("2 DDL-like"), "{}", note.detail);
 }
 
 /// Guard pins for the pg-exact protobuf mapping — non-type statements that share a protobuf
@@ -594,7 +448,7 @@ fn float_precision_selects_storage_width() {
     // Postgres: float(1..=24) is float4, float(25..=53) is float8 — a modeling fact, not a
     // display nicety (4 vs 8 bytes, i vs d alignment).
     let sql = "CREATE TABLE f (a float(24) NOT NULL, b float(25) NOT NULL, c float NOT NULL, id bigint NOT NULL);";
-    let analysis = analyze_sources(&[src("V1__f.sql", sql)], &Config::default());
+    let analysis = analyze("V1__f.sql", sql);
     let kinds: Vec<ColumnKind> = analysis.tables[0].columns.iter().map(|c| c.kind).collect();
     assert_eq!(
         kinds[0],
@@ -619,54 +473,6 @@ fn float_precision_selects_storage_width() {
     );
 }
 
-#[test]
-fn statement_origins_carry_real_line_numbers() {
-    // Line accounting includes comment and in-statement newlines; a single-statement file
-    // cannot distinguish a broken counter from a working one (everything is line 1).
-    let sql = "-- header comment\n\nCREATE TABLE a (x int NOT NULL,\n  y bigint NOT NULL);\n/* block\n   comment */\nCREATE TABLE b (z int NOT NULL);\n";
-    let analysis = analyze_sources(&[src("V1__lines.sql", sql)], &Config::default());
-    let by_name: std::collections::BTreeMap<&str, u32> = analysis
-        .tables
-        .iter()
-        .map(|t| (t.name.as_str(), t.origin.line))
-        .collect();
-    assert_eq!(by_name["a"], 3);
-    assert_eq!(by_name["b"], 7);
-    // Hyphens and slashes that are NOT comment openers must not swallow text.
-    let tricky =
-        "CREATE TABLE c (x int NOT NULL); INSERT INTO c SELECT 1 - 2 / 3;\nCREATE TABLE d (y bigint NOT NULL);";
-    let analysis = analyze_sources(&[src("V1__t.sql", tricky)], &Config::default());
-    assert_eq!(analysis.tables.len(), 2);
-    assert_eq!(analysis.tables[1].origin.line, 2);
-}
-
-#[test]
-fn dynamic_layout_inert_ddl_is_silent() {
-    // A dynamic template that parses to layout-irrelevant DDL (CREATE INDEX) is neither noted
-    // nor counted unanalyzable — deleting the Irrelevant arm in dispatch_dynamic_op survived
-    // the suite because no test exercised a benign dynamic statement.
-    let sql = "CREATE TABLE t (a int NOT NULL, b bigint NOT NULL);
-        DO $$ BEGIN EXECUTE format('CREATE INDEX %I ON t (a)', nm); END $$;";
-    let analysis = analyze_sources(&[src("V1__ix.sql", sql)], &Config::default());
-    assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
-    assert!(!analysis.tables[0].incomplete);
-}
-
-/// Property: a template with no `%` passes through substitute_format byte-identical — over
-/// arbitrary unicode, which pins the char-width walk far wider than fixed samples.
-mod format_identity_property {
-    use crate::substitute_format;
-    use proptest::prelude::*;
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(128))]
-        #[test]
-        fn substitute_format_is_identity_without_percent(template in "[^%]{0,24}") {
-            prop_assert_eq!(substitute_format(&template, "tok"), template);
-        }
-    }
-}
-
 #[cfg(feature = "pg-exact")]
 mod pgq_partition_options {
     use crate::{ParserBackend, SqlSource, analyze_sources_with};
@@ -674,8 +480,7 @@ mod pgq_partition_options {
     #[test]
     fn with_options_children_gain_no_phantom_columns() {
         // `(col WITH OPTIONS ...)` arrives from the raw tree as a type-less ColumnDef; it
-        // must not become a column of type "unknown" (a confirmed pre-fix gate failure on
-        // valid PG DDL).
+        // must not become a column of type "unknown".
         let sql = "CREATE TABLE p (flag boolean NOT NULL, id bigint NOT NULL) PARTITION BY RANGE (id);\n\
                    CREATE TABLE c PARTITION OF p (id WITH OPTIONS NOT NULL) FOR VALUES FROM (1) TO (2);";
         let analysis = analyze_sources_with(
@@ -685,7 +490,8 @@ mod pgq_partition_options {
                 sql: sql.into(),
             }],
             &crate::Config::default(),
-        );
+        )
+        .unwrap();
         assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
         let child = analysis.tables.iter().find(|t| t.name == "c").unwrap();
         let parent = analysis.tables.iter().find(|t| t.name == "p").unwrap();
@@ -698,43 +504,15 @@ mod pgq_partition_options {
 
 /// Regression pins for the hostile-audit batch (each reproduced pre-fix by the refute pass).
 mod audit_fixes {
-    use super::src;
-    use crate::{Config, NoteKind, analyze_sources};
-
-    #[test]
-    fn marker_in_string_literal_does_not_exempt() {
-        let sql = "CREATE TABLE t (a boolean NOT NULL, b bigint NOT NULL, note text DEFAULT 'rowdiet:ignore');";
-        let analysis = analyze_sources(&[src("V1__t.sql", sql)], &Config::default());
-        assert!(!analysis.tables[0].ignored);
-    }
-
-    #[test]
-    fn marker_above_statement_gets_a_note() {
-        let sql = "-- rowdiet:ignore\nCREATE TABLE t (a boolean NOT NULL, b bigint NOT NULL);";
-        let analysis = analyze_sources(&[src("V1__t.sql", sql)], &Config::default());
-        assert!(!analysis.tables[0].ignored);
-        let note = analysis
-            .notes
-            .iter()
-            .find(|n| n.kind == NoteKind::UnusedIgnoreMarker)
-            .expect("stranded marker note");
-        assert_eq!(note.origin.line, 1);
-    }
-
-    #[test]
-    fn attached_marker_still_works_and_produces_no_stranded_note() {
-        let sql = "CREATE TABLE t ( -- rowdiet:ignore\n a boolean, b bigint);";
-        let analysis = analyze_sources(&[src("V1__t.sql", sql)], &Config::default());
-        assert!(analysis.tables[0].ignored);
-        assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
-    }
+    use super::analyze;
+    use crate::NoteKind;
 
     #[test]
     fn rename_onto_existing_table_is_loud() {
         let sql = "CREATE TABLE a (x boolean NOT NULL, y bigint NOT NULL);
             CREATE TABLE b (z int NOT NULL);
             ALTER TABLE a RENAME TO b;";
-        let analysis = analyze_sources(&[src("V1__r.sql", sql)], &Config::default());
+        let analysis = analyze("V1__r.sql", sql);
         assert_eq!(analysis.tables.len(), 1);
         assert!(
             analysis
@@ -750,7 +528,7 @@ mod audit_fixes {
     fn temporary_tables_are_skipped_with_a_note() {
         let sql = "CREATE TEMPORARY TABLE scratch (a boolean NOT NULL, b bigint NOT NULL);
             CREATE TABLE keep (a bigint NOT NULL);";
-        let analysis = analyze_sources(&[src("V1__t.sql", sql)], &Config::default());
+        let analysis = analyze("V1__t.sql", sql);
         assert_eq!(analysis.tables.len(), 1);
         assert_eq!(analysis.tables[0].name, "keep");
         assert!(
@@ -762,14 +540,15 @@ mod audit_fixes {
 
     #[test]
     fn suggested_stats_match_the_suggested_order() {
-        // Rung-not-crossed fixture: nothing avoidable, so both the order AND the stats must
-        // describe the current layout (previously suggested.padding said 0 beside the original
-        // order whose padding is 7).
+        // The end of the row takes the padding anyway, so both the order AND the stats must
+        // describe the current layout.
         let sql = "CREATE TABLE t (flag boolean NOT NULL, a bigint NOT NULL, b timestamptz NOT NULL);";
-        let analysis = analyze_sources(&[src("V1__t.sql", sql)], &Config::default());
+        let analysis = analyze("V1__t.sql", sql);
         let t = &analysis.tables[0];
-        assert_eq!(t.avoidable_bytes_per_row, 0);
+        assert_eq!(t.avoidable_bytes_per_row, 0.0);
+        assert_eq!(t.current.padding, 7.0);
         assert_eq!(t.suggested, t.current);
+        assert_eq!(t.suggested_order, ["flag", "a", "b"]);
     }
 
     #[test]
@@ -783,70 +562,19 @@ mod audit_fixes {
 
     #[test]
     fn skipped_qualified_quoted_target_still_flags_the_table() {
-        // sqlparser cannot parse LIKE ... INCLUDING; the sniffer must still resolve the
-        // schema-qualified quoted name instead of collapsing it to an empty string.
+        // No parser reads `ADD woops`, and the note still has the whole quoted name.
         let sql = r#"CREATE TABLE myschema."My Table" (a bigint NOT NULL);
             ALTER TABLE myschema."My Table" ADD COLUMN broken_seq int, ADD woops;"#;
-        let analysis = analyze_sources(&[src("V1__q.sql", sql)], &Config::default());
+        let analysis = analyze("V1__q.sql", sql);
         let note = &analysis.notes[0];
         assert_eq!(note.kind, NoteKind::SkippedStatement);
         assert!(note.detail.contains("My Table"), "{}", note.detail);
         assert!(analysis.tables[0].incomplete, "{:#?}", analysis.tables);
     }
-
-    #[test]
-    fn dynamic_concrete_create_and_drop_get_targeted_notes() {
-        let sql = "CREATE TABLE t (a bigint NOT NULL);
-            DO $$ BEGIN EXECUTE format('CREATE TABLE audit_log (id %s)', ty); END $$;
-            DO $$ BEGIN EXECUTE 'DROP TABLE t'; END $$;";
-        let analysis = analyze_sources(&[src("V1__d.sql", sql)], &Config::default());
-        assert!(
-            analysis
-                .notes
-                .iter()
-                .any(|n| n.kind == NoteKind::DoBlockDdl && n.detail.contains("audit_log")),
-            "{:?}",
-            analysis.notes
-        );
-        assert!(
-            analysis
-                .notes
-                .iter()
-                .any(|n| n.kind == NoteKind::DoBlockDdl && n.detail.contains("DROP TABLE")),
-            "{:?}",
-            analysis.notes
-        );
-        assert!(
-            !analysis
-                .notes
-                .iter()
-                .any(|n| n.detail.contains("not statically analyzable")),
-            "{:?}",
-            analysis.notes
-        );
-    }
-
-    #[test]
-    fn hostile_do_body_is_capped_not_quadratic() {
-        let body: String = (0..500).map(|i| format!("x{i} create ")).collect();
-        let sql = format!("CREATE TABLE t (a bigint NOT NULL);\nDO $$ BEGIN {body}; END $$;");
-        let started = std::time::Instant::now();
-        let analysis = analyze_sources(&[src("V1__h.sql", &sql)], &Config::default());
-        assert!(started.elapsed().as_secs() < 5, "took {:?}", started.elapsed());
-        assert!(
-            analysis
-                .notes
-                .iter()
-                .any(|n| n.detail.contains("not statically analyzable")),
-            "{:?}",
-            analysis.notes
-        );
-    }
 }
 
 mod audit_fixes_model {
-    use super::src;
-    use crate::{Config, analyze_sources};
+    use super::analyze;
 
     #[test]
     fn dropped_columns_keep_the_original_width_bitmap() {
@@ -855,19 +583,19 @@ mod audit_fixes_model {
         // footprint is 72 and 107 rows fit a page, not the naive 64/120.
         let sql = "CREATE TABLE w (c1 int NOT NULL, c2 int NOT NULL, c3 int NOT NULL, c4 int NOT NULL, c5 int NOT NULL, c6 int NOT NULL, c7 int NOT NULL, c8 int NOT NULL, c9 int NOT NULL, c10 int NOT NULL);
             ALTER TABLE w DROP COLUMN c5;";
-        let analysis = analyze_sources(&[src("V1__w.sql", sql)], &Config::default());
+        let analysis = analyze("V1__w.sql", sql);
         let t = &analysis.tables[0];
         assert_eq!(t.natts, 9);
         assert_eq!(t.dropped_columns, 1);
         assert_eq!(t.current.footprint, Some(72));
         assert_eq!(t.current.rows_per_page, Some(107));
-        assert_eq!(t.avoidable_bytes_per_row, 0);
+        assert_eq!(t.avoidable_bytes_per_row, 0.0);
     }
 
     #[test]
     fn undropped_table_keeps_the_bare_header() {
         let sql = "CREATE TABLE w (c1 int NOT NULL, c2 int NOT NULL, c3 int NOT NULL, c4 int NOT NULL, c5 int NOT NULL, c6 int NOT NULL, c7 int NOT NULL, c8 int NOT NULL, c9 int NOT NULL, c10 int NOT NULL);";
-        let analysis = analyze_sources(&[src("V1__w.sql", sql)], &Config::default());
+        let analysis = analyze("V1__w.sql", sql);
         let t = &analysis.tables[0];
         assert_eq!(t.dropped_columns, 0);
         assert_eq!(t.current.footprint, Some(64));
@@ -880,38 +608,27 @@ mod audit_fixes_model {
         // survive a drop untouched.
         let sql = "CREATE TABLE m (a int NOT NULL, b bigint NOT NULL, c int NOT NULL, d bigint NOT NULL, e int NOT NULL, f int NOT NULL, g int NOT NULL, h int NOT NULL, i int NOT NULL);
             ALTER TABLE m DROP COLUMN e;";
-        let analysis = analyze_sources(&[src("V1__m.sql", sql)], &Config::default());
+        let analysis = analyze("V1__m.sql", sql);
         let t = &analysis.tables[0];
         assert_eq!(t.dropped_columns, 1);
-        assert_eq!(t.avoidable_bytes_per_row, 8);
+        assert_eq!(t.avoidable_bytes_per_row, 8.0);
     }
 
     #[test]
-    fn partition_children_inherit_the_dropped_slots() {
-        let sql = "CREATE TABLE p (a int NOT NULL, b bigint NOT NULL, junk int NOT NULL) PARTITION BY RANGE (b);
-            ALTER TABLE p DROP COLUMN junk;
-            CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (2);";
-        let analysis = analyze_sources(&[src("V1__p.sql", sql)], &Config::default());
-        let child = analysis.tables.iter().find(|t| t.name == "c").unwrap();
-        assert_eq!(child.dropped_columns, 1);
-        assert_eq!(child.current.footprint, analysis.tables[0].current.footprint);
-    }
-}
-
-mod audit_fixes_gate {
-    use super::src;
-    use crate::{Config, analyze_sources, baseline};
-
-    #[test]
-    fn degradation_is_surfaced_and_optionally_gating() {
-        let sql = "CREATE TABLE ok (a bigint NOT NULL);\nALTER TABLE ok ADD COLUMN x @@@ bad;";
-        let analysis = analyze_sources(&[src("V1__b.sql", sql)], &Config::default());
-        let lenient = baseline::evaluate(&analysis, Some(0), false, None);
-        assert!(lenient.skipped_statements > 0);
-        assert!(lenient.incomplete_tables > 0);
-        assert!(!lenient.exceeded, "{lenient:#?}");
-        let strict = baseline::evaluate(&analysis, Some(0), true, None);
-        assert!(strict.exceeded);
+    fn partitions_and_copies_have_no_dropped_slots() {
+        let sql = "CREATE TABLE s (a bigint NOT NULL, junk int, b int NOT NULL, c int NOT NULL, d int NOT NULL,
+                e int NOT NULL, f int NOT NULL, g int NOT NULL, h int NOT NULL) PARTITION BY RANGE (a);
+            ALTER TABLE s DROP COLUMN junk;
+            CREATE TABLE copy (LIKE s);
+            CREATE TABLE part PARTITION OF s FOR VALUES FROM (1) TO (2);";
+        let analysis = analyze("V1__s.sql", sql);
+        let sizes: Vec<_> = analysis
+            .tables
+            .iter()
+            .map(|t| (t.name.as_str(), t.dropped_columns, t.current.footprint.unwrap()))
+            .collect();
+        // The ninth attribute makes the null bitmap of `s` outgrow its header.
+        assert_eq!(sizes, [("s", 1, 72), ("copy", 0, 64), ("part", 0, 64)]);
     }
 }
 
@@ -926,18 +643,46 @@ mod keying_portability {
             name: "V1__m.sql".into(),
             sql: sql.into(),
         };
-        let a = analyze_sources_with(ParserBackend::Sqlparser, std::slice::from_ref(&src), &Config::default());
-        let b = analyze_sources_with(ParserBackend::PgExact, &[src], &Config::default());
+        let a = analyze_sources_with(ParserBackend::Sqlparser, std::slice::from_ref(&src), &Config::default()).unwrap();
+        let b = analyze_sources_with(ParserBackend::PgExact, &[src], &Config::default()).unwrap();
         assert_eq!(a.tables[0].name, "mytable");
         assert_eq!(b.tables[0].name, "mytable");
         assert_eq!(a.tables[0].display, "MyTable");
-        assert_eq!(a.tables[0].layout_signature, b.tables[0].layout_signature);
+        assert_eq!(a.tables[0].current, b.tables[0].current);
     }
 }
 
 mod schema_qualification {
-    use super::src;
-    use crate::{Config, analyze_sources};
+    use super::{BACKENDS, analyze, src};
+    use crate::{Config, analyze_sources_with};
+
+    #[test]
+    fn only_ascii_letters_fold() {
+        let sql =
+            "CREATE TABLE \u{dc}BER_Gr\u{f6}\u{df}e (id int); ALTER TABLE \u{dc}ber_GR\u{f6}\u{df}E ADD COLUMN b int;";
+        for backend in BACKENDS {
+            let analysis = analyze_sources_with(*backend, &[src("V1__u.sql", sql)], &Config::default()).unwrap();
+            let tables: Vec<(&str, usize)> = analysis.tables.iter().map(|t| (t.name.as_str(), t.natts)).collect();
+            assert_eq!(tables, [("\u{dc}ber_gr\u{f6}\u{df}e", 2)], "{backend:?}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_table_stays_in_its_schema() {
+        let sql = "CREATE TABLE s.old (a bigint);
+            ALTER TABLE s.old RENAME TO new;
+            CREATE TABLE new (id bigint, flag boolean);
+            ALTER TABLE s.new ADD COLUMN b int, ADD COLUMN c int;
+            CREATE TABLE \"Q.x\".\"Old\" (a int);
+            ALTER TABLE \"Q.x\".\"Old\" RENAME TO \"New\";
+            ALTER TABLE \"Q.x\".\"New\" ADD COLUMN b int, ADD COLUMN c int, ADD COLUMN d int;";
+        for backend in BACKENDS {
+            let analysis = analyze_sources_with(*backend, &[src("V1__r.sql", sql)], &Config::default()).unwrap();
+            let tables: Vec<(&str, usize)> = analysis.tables.iter().map(|t| (t.name.as_str(), t.natts)).collect();
+            assert_eq!(tables, [("s.new", 3), ("new", 2), ("Q.x.New", 4)], "{backend:?}");
+            assert!(analysis.notes.is_empty(), "{backend:?}: {:?}", analysis.notes);
+        }
+    }
 
     #[test]
     fn same_named_tables_in_different_schemas_are_distinct() {
@@ -945,8 +690,8 @@ mod schema_qualification {
         // the first relation vanished with only a redefined note.
         let sql = "CREATE SCHEMA a;\nCREATE SCHEMA b;\n\
                    CREATE TABLE a.things (flag boolean NOT NULL, id bigint NOT NULL);\n\
-                   CREATE TABLE b.things (id bigint NOT NULL, flag boolean NOT NULL);";
-        let analysis = analyze_sources(&[src("V1__s.sql", sql)], &Config::default());
+                   CREATE TABLE b.things (id bigint NOT NULL);";
+        let analysis = analyze("V1__s.sql", sql);
         assert_eq!(analysis.tables.len(), 2, "{:#?}", analysis.tables);
         assert_eq!(analysis.tables[0].name, "a.things");
         assert_eq!(analysis.tables[1].name, "b.things");
@@ -955,10 +700,29 @@ mod schema_qualification {
     }
 
     #[test]
+    fn a_table_without_a_schema_is_in_public() {
+        const NAMES: [&str; 4] = ["t", "public.T", "\"t\"", "\"public\".\"t\""];
+        for (create, other) in NAMES.iter().flat_map(|create| NAMES.map(|other| (create, other))) {
+            let sql = format!(
+                "CREATE TABLE {create} (a int); CREATE TABLE app.t (a int);
+                 ALTER TABLE {other} ADD b int; CREATE TABLE copy (LIKE {other});
+                 ALTER TABLE {other} RENAME TO u; ALTER TABLE u ADD c int;
+                 CREATE TABLE {create} (a int); DROP TABLE {other};"
+            );
+            for backend in BACKENDS {
+                let analysis = analyze_sources_with(*backend, &[src("V1.sql", &sql)], &Config::default()).unwrap();
+                let tables: Vec<(&str, usize)> = analysis.tables.iter().map(|t| (t.name.as_str(), t.natts)).collect();
+                assert_eq!(tables, [("u", 3), ("app.t", 1), ("copy", 2)], "{backend:?} {sql}");
+                assert!(analysis.notes.is_empty(), "{backend:?} {sql}: {:?}", analysis.notes);
+            }
+        }
+    }
+
+    #[test]
     fn qualified_alters_fold_onto_qualified_creates() {
         let sql = "CREATE TABLE app.users (flag boolean NOT NULL, id bigint NOT NULL);\n\
                    ALTER TABLE app.users ADD COLUMN n int NOT NULL;";
-        let analysis = analyze_sources(&[src("V1__q.sql", sql)], &Config::default());
+        let analysis = analyze("V1__q.sql", sql);
         assert_eq!(analysis.tables[0].name, "app.users");
         assert_eq!(analysis.tables[0].natts, 3);
         assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
@@ -966,40 +730,15 @@ mod schema_qualification {
 }
 
 mod postaudit_pins {
-    use super::src;
-    use crate::{Config, NoteKind, analyze_sources, baseline};
-
-    #[test]
-    fn clean_analysis_passes_even_with_fail_on_degraded() {
-        let analysis = analyze_sources(
-            &[src("V1__c.sql", "CREATE TABLE ok (a bigint NOT NULL);")],
-            &Config::default(),
-        );
-        let strict = baseline::evaluate(&analysis, Some(0), true, None);
-        assert_eq!(strict.skipped_statements, 0);
-        assert_eq!(strict.incomplete_tables, 0);
-        assert!(!strict.exceeded, "{strict:#?}");
-    }
-
-    #[test]
-    fn accept_matches_the_display_spelling_too() {
-        let sql = "CREATE TABLE MyTable (a int NOT NULL, b bigint NOT NULL, c int NOT NULL, d bigint NOT NULL);";
-        let analysis = analyze_sources(&[src("V1__m.sql", sql)], &Config::default());
-        let mut base = baseline::Baseline {
-            rowdiet: "test".into(),
-            fail_over: 0,
-            tables: std::collections::BTreeMap::new(),
-        };
-        baseline::accept_tables(&mut base, &analysis, &["MyTable".into()]).unwrap();
-        assert!(base.tables.contains_key("mytable"), "{base:?}");
-    }
+    use super::analyze;
+    use crate::NoteKind;
 
     #[test]
     fn self_rename_keeps_the_table() {
         // ALTER TABLE a RENAME TO A folds onto the same key; the collision guard must not
         // treat it as replacing an existing table (a mutated guard deleted the table).
         let sql = "CREATE TABLE a (flag boolean NOT NULL, id bigint NOT NULL);\nALTER TABLE a RENAME TO A;";
-        let analysis = analyze_sources(&[src("V1__a.sql", sql)], &Config::default());
+        let analysis = analyze("V1__a.sql", sql);
         assert_eq!(analysis.tables.len(), 1);
         assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
     }
@@ -1014,7 +753,7 @@ mod postaudit_pins {
             "CREATE TABLE w ({}); ALTER TABLE w DROP COLUMN c9;",
             cols.trim_end_matches(", ")
         );
-        let analysis = analyze_sources(&[src("V1__w.sql", &sql)], &Config::default());
+        let analysis = analyze("V1__w.sql", &sql);
         let t = &analysis.tables[0];
         assert_eq!(t.natts, 8);
         assert_eq!(t.dropped_columns, 1);
@@ -1022,40 +761,15 @@ mod postaudit_pins {
     }
 
     #[test]
-    fn placeholder_named_dynamic_create_and_drop_stay_summarized() {
-        // A placeholder in the TARGET name cannot become a targeted note; it must fall to the
-        // loud summary (mutating the concreteness guards to true routed it to a note naming
-        // the placeholder token).
-        let sql = "DO $$ BEGIN EXECUTE format('CREATE TABLE %I (id int)', nm); END $$;\n\
-                   DO $$ BEGIN EXECUTE format('DROP TABLE %I', nm); END $$;";
-        let analysis = analyze_sources(&[src("V1__p.sql", sql)], &Config::default());
-        assert_eq!(analysis.notes.len(), 2, "{:#?}", analysis.notes);
-        for note in &analysis.notes {
-            assert!(note.detail.contains("not statically analyzable"), "{}", note.detail);
-            assert!(!note.detail.contains("rowdiet_dyn"), "{}", note.detail);
-        }
-    }
-
-    #[test]
-    fn do_scan_cap_returns_unanalyzable_not_a_late_parse() {
-        // Keyword #34 would parse; the cap (32 attempts) must fire first. An uncapped scan
-        // reaches it and emits a conditional CREATE note instead of the summary.
+    fn a_table_behind_too_many_keywords_warns() {
+        // Keyword #34 would parse; the cap (32 attempts) must fire first.
         let noise: String = (0..33).map(|i| format!("k{i} create ")).collect();
         let sql = format!("DO $$ BEGIN {noise} create table capx (id int); END $$;");
-        let analysis = analyze_sources(&[src("V1__cap.sql", &sql)], &Config::default());
-        assert!(
-            analysis
-                .notes
-                .iter()
-                .any(|n| n.kind == NoteKind::DoBlockDdl && n.detail.contains("not statically analyzable")),
-            "{:#?}",
-            analysis.notes
-        );
-        assert!(
-            !analysis.notes.iter().any(|n| n.detail.contains("capx")),
-            "{:#?}",
-            analysis.notes
-        );
+        let analysis = analyze("V1__cap.sql", &sql);
+        assert_eq!(analysis.notes.len(), 1, "{:#?}", analysis.notes);
+        assert_eq!(analysis.notes[0].kind, NoteKind::SkippedStatement);
+        assert!(analysis.notes[0].detail.contains("capx"), "{:#?}", analysis.notes);
+        assert!(analysis.tables.is_empty());
     }
 }
 
@@ -1068,7 +782,7 @@ fn duplicate_column_in_create_is_loud_and_kept_once() {
         kind smallint NOT NULL,
         balance bigint NOT NULL
     );";
-    let analysis = analyze_sources(&[src("V1__dup.sql", sql)], &Config::default());
+    let analysis = analyze("V1__dup.sql", sql);
     let table = &analysis.tables[0];
     assert_eq!(table.natts, 4, "first occurrence kept, duplicate dropped");
     assert!(
@@ -1085,11 +799,11 @@ fn duplicate_column_in_create_is_loud_and_kept_once() {
         "{:?}",
         analysis.notes
     );
-    let gate = crate::baseline::evaluate(&analysis, None, true, None);
-    assert!(gate.exceeded, "fail-on-degraded must catch the duplicate");
+    assert!(analysis.findings.is_empty(), "{analysis}");
     #[cfg(feature = "pg-exact")]
     {
-        let exact = analyze_sources_with(ParserBackend::PgExact, &[src("V1__dup.sql", sql)], &Config::default());
+        let exact =
+            analyze_sources_with(ParserBackend::PgExact, &[src("V1__dup.sql", sql)], &Config::default()).unwrap();
         assert_eq!(exact.tables[0].natts, 4);
         assert!(exact.tables[0].incomplete);
     }
@@ -1098,21 +812,15 @@ fn duplicate_column_in_create_is_loud_and_kept_once() {
 #[test]
 fn duplicate_check_follows_identifier_folding() {
     // Unquoted identifiers fold, so KIND duplicates kind; a quoted "KIND" is a distinct column.
-    let folded = analyze_sources(
-        &[src(
-            "V1__f.sql",
-            "CREATE TABLE t (kind smallint NOT NULL, KIND smallint NOT NULL);",
-        )],
-        &Config::default(),
+    let folded = analyze(
+        "V1__f.sql",
+        "CREATE TABLE t (kind smallint NOT NULL, KIND smallint NOT NULL);",
     );
     assert_eq!(folded.tables[0].natts, 1);
     assert!(folded.tables[0].incomplete);
-    let quoted = analyze_sources(
-        &[src(
-            "V1__q.sql",
-            "CREATE TABLE t (kind smallint NOT NULL, \"KIND\" smallint NOT NULL);",
-        )],
-        &Config::default(),
+    let quoted = analyze(
+        "V1__q.sql",
+        "CREATE TABLE t (kind smallint NOT NULL, \"KIND\" smallint NOT NULL);",
     );
     assert_eq!(quoted.tables[0].natts, 2, "{:?}", quoted.notes);
     assert!(!quoted.tables[0].incomplete);
@@ -1120,78 +828,40 @@ fn duplicate_check_follows_identifier_folding() {
 }
 
 #[test]
-fn analysis_accessors_mirror_the_gate_filter() {
-    let wasteful = src(
-        "V1__w.sql",
-        "CREATE TABLE w (a boolean NOT NULL, b bigint NOT NULL, c boolean NOT NULL, d bigint NOT NULL);",
-    );
-    let ignored = src(
-        "V2__i.sql",
-        "CREATE TABLE i (-- rowdiet:ignore\n a boolean NOT NULL, b bigint NOT NULL);",
-    );
-    let analysis = analyze_sources(&[wasteful, ignored], &Config::default());
-    assert_eq!(analysis.tables.len(), 2);
-    let gated: Vec<&str> = analysis.gated_tables().map(|t| t.name.as_str()).collect();
-    assert_eq!(gated, ["w"], "the ignored table must be outside the gate filter");
-    assert_eq!(analysis.worst_avoidable(), analysis.tables[0].avoidable_bytes_per_row);
-    assert!(analysis.worst_avoidable() > 0);
-    let empty = analyze_sources(&[], &Config::default());
-    assert_eq!(empty.worst_avoidable(), 0);
-}
-
-#[test]
 fn like_expands_from_a_known_same_run_source() {
-    // Plain `(LIKE s)` copies s's columns verbatim, so the copy carries s's exact layout — same
-    // signature, same avoidable waste — instead of landing incomplete.
-    let a = analyze_sources(
-        &[src(
-            "V1.sql",
-            "CREATE TABLE s (a int NOT NULL, b bigint NOT NULL, c int NOT NULL, d bigint NOT NULL);
+    // Plain `(LIKE s)` copies s's columns verbatim, so the copy carries s's exact layout instead
+    // of landing incomplete.
+    let a = analyze(
+        "V1.sql",
+        "CREATE TABLE s (a int NOT NULL, b bigint NOT NULL, c int NOT NULL, d bigint NOT NULL);
              CREATE TABLE cp (LIKE s);",
-        )],
-        &Config::default(),
     );
     let s = a.tables.iter().find(|t| t.name == "s").unwrap();
     let cp = a.tables.iter().find(|t| t.name == "cp").unwrap();
     assert!(!cp.incomplete, "a LIKE of a known table expands");
     assert_eq!(cp.natts, 4);
-    assert_eq!(cp.layout_signature, s.layout_signature);
+    assert_eq!(cp.columns, s.columns);
     assert_eq!(cp.avoidable_bytes_per_row, s.avoidable_bytes_per_row);
-    assert_eq!(cp.avoidable_bytes_per_row, 8);
+    assert_eq!(cp.avoidable_bytes_per_row, 8.0);
     assert!(a.notes.is_empty(), "{:#?}", a.notes);
 }
 
 #[test]
-fn incomplete_table_reports_unknown_not_a_false_pass() {
-    // A LIKE of a table not in the analyzed set cannot be expanded — it must not look like a
-    // clean, fully-analyzed pass (the false negative behind the report).
-    let a = analyze_sources(&[src("V1.sql", "CREATE TABLE c (LIKE nowhere);")], &Config::default());
+fn incomplete_table_reports_unknown() {
+    // A LIKE of a table not in the analyzed set cannot be expanded.
+    let a = analyze("V1.sql", "CREATE TABLE c (LIKE nowhere);");
     let c = &a.tables[0];
     assert!(c.incomplete);
     assert_eq!(c.tier, layout::Tier::Unknown);
     assert_eq!(c.current.footprint, None);
-    assert_eq!(c.avoidable_bytes_per_row, 0);
-    let outcome = baseline::evaluate(&a, Some(0), false, None);
-    assert_eq!(outcome.verdicts["c"], baseline::TableVerdict::Incomplete);
-    assert!(!outcome.exceeded, "incomplete alone does not fail the gate");
-    assert!(
-        baseline::evaluate(&a, Some(0), true, None).exceeded,
-        "but --fail-on-degraded escalates it"
-    );
+    assert_eq!(c.avoidable_bytes_per_row, 0.0);
     // INHERITS of an unknown parent is the same class — the unknown/incomplete path must be
     // exercised by a fixture, since a corpus where every LIKE expands never reaches it.
-    let inh = analyze_sources(
-        &[src("V3.sql", "CREATE TABLE k () INHERITS (unknown_parent);")],
-        &Config::default(),
-    );
+    let inh = analyze("V3.sql", "CREATE TABLE k () INHERITS (unknown_parent);");
     assert!(inh.tables[0].incomplete);
     assert_eq!(inh.tables[0].tier, layout::Tier::Unknown);
-    assert_eq!(
-        baseline::evaluate(&inh, Some(0), false, None).verdicts["k"],
-        baseline::TableVerdict::Incomplete
-    );
     // A genuinely empty but complete table stays exact — the fix keys on incompleteness, not natts.
-    let empty = analyze_sources(&[src("V2.sql", "CREATE TABLE e ();")], &Config::default());
+    let empty = analyze("V2.sql", "CREATE TABLE e ();");
     assert!(!empty.tables[0].incomplete);
     assert_eq!(empty.tables[0].tier, layout::Tier::Exact);
 }

@@ -1,5 +1,4 @@
 use super::*;
-use crate::ParserBackend;
 
 fn fixture_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("rowdiet-fs-test-{}-{tag}", std::process::id()));
@@ -23,19 +22,41 @@ fn analyze_dir_walks_in_version_order() {
 }
 
 #[test]
-fn analyze_dir_with_selects_the_backend() {
-    let dir = fixture_dir("backend");
-    let default = analyze_dir_with(ParserBackend::Sqlparser, &dir, &Config::default()).unwrap();
-    assert_eq!(default.tables[0].natts, 3);
-    #[cfg(feature = "pg-exact")]
-    {
-        let exact = analyze_dir_with(ParserBackend::PgExact, &dir, &Config::default()).unwrap();
-        assert_eq!(exact.tables[0].natts, default.tables[0].natts);
-        assert_eq!(
-            exact.tables[0].avoidable_bytes_per_row,
-            default.tables[0].avoidable_bytes_per_row
-        );
-    }
+fn files_without_a_version_come_by_name() {
+    let dir = std::env::temp_dir().join(format!("rowdiet-fs-test-{}-names", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("account.sql"), "CREATE TABLE account (id bigint);").unwrap();
+    let add = "ALTER TABLE account ADD COLUMN a int;";
+    std::fs::write(dir.join("account_limits.sql"), add).unwrap();
+    let analysis = analyze_dir(&dir, &Config::default()).unwrap();
+    assert_eq!((analysis.tables[0].natts, analysis.notes.len()), (2, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_name_of_the_folder_is_no_version() {
+    let root = std::env::temp_dir().join(format!("rowdiet-fs-test-{}-numbered", std::process::id()));
+    let dir = root.join("2_app");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("V3__a.sql"), "").unwrap();
+    std::fs::write(dir.join("R__view.sql"), "").unwrap();
+    let config = Config {
+        after: Some("1".parse().unwrap()),
+        ..Config::default()
+    };
+    assert_eq!(analyze_dir(&dir, &config).unwrap().checked.migrations, 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_feature_selects_the_parser() {
+    let dir = std::env::temp_dir().join(format!("rowdiet-fs-test-{}-parser", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // sqlparser has no exclusion constraints.
+    let sql = "CREATE TABLE room (id bigint, EXCLUDE USING gist (id WITH =));";
+    std::fs::write(dir.join("V1.sql"), sql).unwrap();
+    let analysis = analyze_dir(&dir, &Config::default()).unwrap();
+    assert_eq!(analysis.is_clean(), cfg!(feature = "pg-exact"), "{analysis}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -139,14 +160,27 @@ fn hidden_entries_are_skipped_but_a_hidden_root_works() {
 }
 
 #[test]
-fn empty_scan_is_noted() {
+fn a_directory_without_sql_is_an_error() {
     let dir = std::env::temp_dir().join(format!("rowdiet-fs-test-{}-empty", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("readme.txt"), "not sql").unwrap();
-    let analysis = analyze_dir(&dir, &Config::default()).unwrap();
-    assert!(analysis.tables.is_empty());
-    assert_eq!(analysis.notes.len(), 1);
-    assert_eq!(analysis.notes[0].kind, crate::fold::NoteKind::EmptyScan);
-    assert_eq!(analysis.notes[0].origin.line, 0);
+    let error = analyze_dir(&dir, &Config::default()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert_eq!(error.to_string(), format!("{}: no .sql files here", dir.display()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_wrong_start_is_an_error() {
+    let dir = fixture_dir("after");
+    let after = |version: &str| {
+        let config = Config {
+            after: Some(version.parse().unwrap()),
+            ..Config::default()
+        };
+        analyze_dir(&dir, &config)
+    };
+    assert_eq!(after("1").unwrap().checked.migrations, 1);
+    assert_eq!(after("3").unwrap_err().kind(), io::ErrorKind::InvalidInput);
     let _ = std::fs::remove_dir_all(&dir);
 }

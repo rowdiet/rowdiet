@@ -2,14 +2,10 @@
 //! cargo-subcommand shim (`cargo rowdiet ...`). Not a library API — programmatic users
 //! (embedding the analysis, writing adapters) want [`rowdiet_core`] instead.
 
-mod render;
-
 use clap::{Parser, ValueEnum};
-use rowdiet_core::catalog::parse_assume_spec;
-use rowdiet_core::{
-    Analysis, Baseline, Config, Note, ParserBackend, SqlSource, analyze_sources_with, baseline, fs as core_fs,
-};
-use std::io::Read as _;
+use rowdiet_core::{Analysis, Config, SqlSource, Version, analyze_sources, fs as core_fs, parse_assume_spec, render};
+use std::collections::BTreeSet;
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -17,73 +13,71 @@ use std::process::ExitCode;
 #[command(
     name = "rowdiet",
     version,
-    about = "Postgres column-tetris linter: static alignment-padding analysis of migration DDL (no database needed)"
+    about = "Finds the columns that a Postgres migration puts in a wasteful order (no database needed)",
+    after_help = "To keep a column order, add a comment to the statement: -- rowdiet:ignore <reason>\n\n\
+                  Exit code: 0 when no column should move, 1 when columns should move, 2 when the check cannot run."
 )]
 struct Cli {
-    /// SQL files, migration directories (recursed, version-ordered), or '-' for stdin
+    /// SQL files, folders with SQL files, or '-' for stdin; read in the order of their versions
     #[arg(required = true)]
     paths: Vec<String>,
-    #[arg(long, value_enum, default_value_t = Format::Text)]
-    format: Format,
-    /// Exit 1 if any table's avoidable bytes/row exceed this threshold
-    #[arg(long, value_name = "BYTES")]
-    fail_over: Option<u64>,
-    /// Print a reordered CREATE TABLE for each table with avoidable waste
-    #[arg(long)]
-    suggest: bool,
-    /// Project the per-row waste over N rows in the text report
-    #[arg(long, value_name = "N")]
-    rows: Option<u64>,
-    /// Teach an unknown type: NAME=varlena:ALIGN or NAME=fixed:LEN:ALIGN (align c|s|i|d); repeatable
+    /// Check only the migrations after this version; the others have run already
+    #[arg(long, value_name = "VERSION")]
+    after: Option<Version>,
+    /// Output format [default: github in GitHub Actions, text elsewhere]
+    #[arg(long, value_enum)]
+    format: Option<Format>,
+    /// Describe an unknown type: NAME=varlena:ALIGN or NAME=fixed:LEN:ALIGN (align c|s|i|d); repeatable
     #[arg(long = "assume-type", value_name = "SPEC")]
     assume_type: Vec<String>,
-    /// Parser backend: pure-Rust sqlparser (default) or the real PG17 grammar via libpg_query
-    #[arg(long, value_enum, default_value_t = ParserChoice::Sqlparser)]
-    parser: ParserChoice,
-    /// Baseline file with per-table accepted-debt allowances (brownfield freeze-known-debt gating)
-    #[arg(long, value_name = "FILE")]
-    baseline: Option<PathBuf>,
-    /// Rewrite the baseline from the current analysis (entries for tables over the fail-over)
-    #[arg(long, requires = "baseline", conflicts_with = "accept")]
-    update_baseline: bool,
-    /// Accept one table's current state into the baseline, leaving other entries untouched; repeatable
-    #[arg(long, value_name = "TABLE", requires = "baseline")]
-    accept: Vec<String>,
-    /// Also exit 1 when statements were skipped or tables are incomplete (degraded analysis)
-    #[arg(long)]
-    fail_on_degraded: bool,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Format {
     Text,
     Json,
     Github,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum ParserChoice {
-    Sqlparser,
-    PgExact,
-}
+/// Options of 0.1 without a successor of the same name.
+const REMOVED: [&str; 8] = [
+    "--accept",
+    "--baseline",
+    "--fail-on-degraded",
+    "--fail-over",
+    "--parser",
+    "--rows",
+    "--suggest",
+    "--update-baseline",
+];
 
-fn backend(choice: ParserChoice) -> Result<ParserBackend, String> {
-    match choice {
-        ParserChoice::Sqlparser => Ok(ParserBackend::Sqlparser),
-        #[cfg(feature = "pg-exact")]
-        ParserChoice::PgExact => Ok(ParserBackend::PgExact),
-        #[cfg(not(feature = "pg-exact"))]
-        ParserChoice::PgExact => Err("this rowdiet binary was built without the pg-exact feature".to_string()),
-    }
-}
-
-/// Run the CLI on `args` (argv\[0\] included, as from [`std::env::args`]). Exit code 0: clean
-/// pass (baseline maintenance exits 0 without gating); 1: the gate failed; 2: setup errors
-/// (bad paths, bad specs, bad baseline JSON). Invalid flags exit the process from inside clap.
+/// Run the CLI on `args` (argv\[0\] included, as from [`std::env::args`]). Exit code 0: nothing to
+/// change; 1: some columns should move; 2: setup errors (bad paths, bad flags, a wrong `--after`).
+/// `--help` and `--version` exit the process from inside clap.
 pub fn cli_main(args: impl IntoIterator<Item = String>) -> ExitCode {
-    let cli = Cli::parse_from(args);
-    match run(&cli) {
-        Ok(code) => code,
+    let args: Vec<String> = args.into_iter().collect();
+    let flags = args.iter().filter_map(|arg| arg.split('=').next());
+    let removed: Vec<&str> = flags.filter(|flag| REMOVED.contains(flag)).collect();
+    let result = match removed.is_empty() {
+        false => Err(format!(
+            "gone since version 0.2: {}, see https://github.com/rowdiet/rowdiet#upgrade-from-01",
+            removed.join(", ")
+        )),
+        true => match Cli::try_parse_from(args) {
+            Ok(cli) => run(&cli),
+            Err(error) if error.use_stderr() => {
+                // The message quotes the argument, and a file name can hold line breaks.
+                for line in error.to_string().lines() {
+                    eprintln!("{}", render::escape_text(line));
+                }
+                return ExitCode::from(2);
+            }
+            Err(help) => help.exit(),
+        },
+    };
+    match result {
+        Ok(analysis) if analysis.findings.is_empty() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::from(1),
         Err(message) => {
             eprintln!("rowdiet: {}", render::escape_text(&message));
             ExitCode::from(2)
@@ -91,151 +85,103 @@ pub fn cli_main(args: impl IntoIterator<Item = String>) -> ExitCode {
     }
 }
 
-fn run(cli: &Cli) -> Result<ExitCode, String> {
-    let config = build_config(&cli.assume_type)?;
-    let gathered = gather_sources(&cli.paths)?;
-    let mut analysis = analyze_sources_with(backend(cli.parser)?, &gathered.sources, &config);
-    for dir in &gathered.empty_dirs {
-        analysis.notes.push(Note::empty_scan(dir));
-    }
-    let analysis = analysis;
-    if cli.update_baseline || !cli.accept.is_empty() {
-        let path = cli.baseline.as_deref().ok_or("--baseline FILE is required")?;
-        return maintain_baseline(cli, path, &analysis);
-    }
-    let loaded = match &cli.baseline {
-        Some(path) => Some(load_baseline(path)?),
-        None => None,
+fn run(cli: &Cli) -> Result<Analysis, String> {
+    let in_actions = std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true");
+    let format = cli
+        .format
+        .unwrap_or(if in_actions { Format::Github } else { Format::Text });
+    let config = Config {
+        after: cli.after.clone(),
+        assume: cli
+            .assume_type
+            .iter()
+            .map(|spec| parse_assume_spec(spec).map_err(|e| format!("--{e}")))
+            .collect::<Result<_, _>>()?,
     };
-    let gate = baseline::evaluate(&analysis, cli.fail_over, cli.fail_on_degraded, loaded.as_ref());
-    let shown_fail_over = cli.fail_over.or_else(|| loaded.as_ref().map(|b| b.fail_over));
-    let output = match cli.format {
-        Format::Text => render::text(&analysis, cli.rows, cli.suggest, &gate),
-        Format::Json => render::json(&analysis, shown_fail_over, &gate)?,
-        Format::Github => render::github(&analysis, &gate),
-    };
-    print!("{output}");
-    if matches!(cli.format, Format::Github) {
-        append_step_summary(&analysis, &gate);
+    let sources = gather_sources(&cli.paths)?;
+    let mut analysis = analyze_sources(&sources, &config).map_err(|error| error.to_string())?;
+    if format == Format::Github {
+        name_from_checkout_root(&mut analysis);
     }
-    Ok(if gate.exceeded {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    })
+    match format {
+        Format::Text => print(&(render::text(&analysis) + &start_hint(&analysis)))?,
+        Format::Github => print(&(render::github(&analysis) + &start_hint(&analysis)))?,
+        Format::Json => print(&(json(&analysis)? + "\n"))?,
+    }
+    Ok(analysis)
 }
 
-/// Under GitHub Actions the annotation stream is capped by the runner (10 per severity per
-/// step), so `--format github` also appends the full report to `$GITHUB_STEP_SUMMARY` when the
-/// environment provides it. Best-effort: a broken summary path must not change the exit code.
-fn append_step_summary(analysis: &Analysis, gate: &rowdiet_core::GateOutcome) {
-    let Ok(path) = std::env::var("GITHUB_STEP_SUMMARY") else {
+fn start_hint(analysis: &Analysis) -> String {
+    match &analysis.clean_after {
+        Some(version) => {
+            format!("If these migrations have run in production already, leave them out: --after {version}\n")
+        }
+        None => String::new(),
+    }
+}
+
+fn print(report: &str) -> Result<(), String> {
+    match std::io::stdout().write_all(report.as_bytes()) {
+        // `rowdiet … | head` closes the pipe early.
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => Err(format!("cannot write the report: {error}")),
+        _ => Ok(()),
+    }
+}
+
+fn json(analysis: &Analysis) -> Result<String, String> {
+    let value = serde_json::json!({
+        "rowdiet": env!("CARGO_PKG_VERSION"),
+        "analysis": serde_json::to_value(analysis).map_err(|e| e.to_string())?,
+    });
+    // `##` only occurs inside strings, where `\u0023` decodes back to the same character.
+    serde_json::to_string_pretty(&value)
+        .map(|s| s.replace("##", "#\\u0023"))
+        .map_err(|e| e.to_string())
+}
+
+/// GitHub finds the file of an annotation by its path in the repository, while the paths on the
+/// command line start at the working directory.
+fn name_from_checkout_root(analysis: &mut Analysis) {
+    let Some(root) = std::env::var_os("GITHUB_WORKSPACE").and_then(|root| std::fs::canonicalize(root).ok()) else {
         return;
     };
-    if path.is_empty() {
-        return;
-    }
-    let summary = render::github_step_summary(analysis, gate);
-    let written = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, summary.as_bytes()));
-    if let Err(e) = written {
-        eprintln!("rowdiet: could not append the step summary ({path}: {e})");
+    let findings = analysis.findings.iter_mut().map(|finding| &mut finding.origin);
+    let notes = analysis.notes.iter_mut().map(|note| &mut note.origin);
+    for origin in findings.chain(notes) {
+        let path = std::fs::canonicalize(&origin.source).ok();
+        if let Some(in_checkout) = path.as_deref().and_then(|path| path.strip_prefix(&root).ok()) {
+            origin.source = in_checkout.display().to_string();
+        }
     }
 }
 
-/// The maintenance operations: `--update-baseline` rewrites the file wholesale;
-/// `--accept <table>` refreshes exactly the named entries. Both exit 0 without gating.
-fn maintain_baseline(cli: &Cli, path: &Path, analysis: &Analysis) -> Result<ExitCode, String> {
-    let existing = if path.exists() {
-        Some(load_baseline(path)?)
-    } else {
-        None
-    };
-    let written = if cli.update_baseline {
-        let fail_over = cli
-            .fail_over
-            .or_else(|| existing.as_ref().map(|b| b.fail_over))
-            .ok_or("--update-baseline needs --fail-over (there is no existing baseline to take it from)")?;
-        let updated = baseline::build_from(analysis, fail_over, env!("CARGO_PKG_VERSION"));
-        write_baseline(path, &updated)?;
-        updated
-    } else {
-        let mut updated = existing.ok_or_else(|| {
-            format!(
-                "--accept needs an existing baseline file (create one with --update-baseline): {}",
-                path.display()
-            )
-        })?;
-        baseline::accept_tables(&mut updated, analysis, &cli.accept)?;
-        updated.rowdiet = env!("CARGO_PKG_VERSION").to_string();
-        write_baseline(path, &updated)?;
-        updated
-    };
-    println!(
-        "baseline written: {} — {} table(s) with accepted debt, fail-over {}",
-        path.display(),
-        written.tables.len(),
-        written.fail_over
-    );
-    Ok(ExitCode::SUCCESS)
-}
-
-fn load_baseline(path: &Path) -> Result<Baseline, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: bad baseline JSON: {e}", path.display()))
-}
-
-fn write_baseline(path: &Path, baseline: &Baseline) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(baseline).map_err(|e| e.to_string())? + "\n";
-    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
-}
-
-fn build_config(specs: &[String]) -> Result<Config, String> {
-    let mut config = Config::default();
-    for spec in specs {
-        let (name, kind) = parse_assume_spec(spec).map_err(|e| format!("--{e}"))?;
-        config.assume.insert(name, kind);
-    }
-    Ok(config)
-}
-
-struct Gathered {
-    sources: Vec<SqlSource>,
-    /// Directory arguments that matched no SQL files — surfaced as empty-scan notes so a
-    /// typo'd path cannot gate green forever.
-    empty_dirs: Vec<String>,
-}
-
-fn gather_sources(paths: &[String]) -> Result<Gathered, String> {
+fn gather_sources(paths: &[String]) -> Result<Vec<SqlSource>, String> {
     let mut sources = Vec::new();
-    let mut empty_dirs = Vec::new();
+    // A shell expands `db/**` to the folders and to the files in them.
+    let mut seen = BTreeSet::new();
+    let mut is_new = |file: &PathBuf| seen.insert(std::fs::canonicalize(file).unwrap_or_else(|_| file.clone()));
     for raw in paths {
         if raw == "-" {
             let mut sql = String::new();
             std::io::stdin()
                 .read_to_string(&mut sql)
                 .map_err(|e| format!("stdin: {e}"))?;
-            sources.push(SqlSource {
-                name: "<stdin>".into(),
-                sql,
-            });
+            // Behind a pipe this means that the command in front of it has failed.
+            if sql.trim().is_empty() {
+                return Err("stdin is empty".to_string());
+            }
+            sources.push(SqlSource::new("<stdin>", sql));
             continue;
         }
         let path = Path::new(raw);
-        if path.is_dir() {
-            let files = core_fs::collect_sql_files(path).map_err(|e| format!("{raw}: {e}"))?;
-            if files.is_empty() {
-                empty_dirs.push(raw.clone());
-            }
-            sources.append(&mut read_files(files)?);
-        } else {
-            sources.push(core_fs::read_source(path).map_err(|e| format!("{raw}: {e}"))?);
-        }
+        let mut files = match path.is_dir() {
+            true => core_fs::collect_sql_files(path).map_err(|e| format!("{raw}: {e}"))?,
+            false => vec![path.to_path_buf()],
+        };
+        files.retain(&mut is_new);
+        sources.append(&mut read_files(files)?);
     }
-    Ok(Gathered { sources, empty_dirs })
+    Ok(sources)
 }
 
 /// Read a directory's collected files, in order. Reading is the CLI's second-largest wall-time

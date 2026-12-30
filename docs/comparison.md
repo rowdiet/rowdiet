@@ -1,40 +1,44 @@
-# How rowdiet compares
+# Other tools for column order
 
-The criteria that matter for a column-order tool: does it work statically (no database), does
-it understand a migration *series* rather than single statements, is it honest about what is
-byte-exact versus estimated, and can it gate CI. Snapshot below verified 2026-07-24;
-corrections welcome.
+These tools also look at the column order of Postgres tables. We checked them at their sources on 30 December
+2026. Corrections are welcome.
 
-| | static, no DB | migration-series | exact/estimate honesty | CI gate + baseline | embeddable |
-|---|---|---|---|---|---|
-| **rowdiet** | yes | yes (folds ALTERs in version order) | two tiers, labeled | yes (`--fail-over`, baseline files) | Rust lib, wasm, JVM |
-| `pg_column_byte_packer` | yes | generation-time only | n/a (reorders, doesn't report) | no | Ruby/ActiveRecord |
-| Atlas `PG110` | no (needs a dev database) | via schema diff | single verdict | warn-level | Atlas pipeline |
-| `pg_column_tetris` (extension) | no (runs inside Postgres) | n/a (inspects live catalogs) | reports live layout | no | SQL |
-| pgtableoptimizer.com | yes (in browser) | no (first statement only) | none — see notes | no | webpage |
-| squawk | yes | per-statement | n/a | yes (no layout rules) | CLI/CI |
+| tool | what it does | works on | what it needs |
+|---|---|---|---|
+| **rowdiet** | names the columns to move and the bytes that this saves | new tables, and columns added to existing ones | the migration files |
+| [Atlas][atlas], check `PG110` | reports a table with "non-optimal data alignment" | new tables | [Atlas Pro and a dev database][atlas-lint] |
+| [MigrationPilot][pilot], rule `MP061` | reports a fixed-width column behind one of variable length | new tables | the migration files |
+| [ptah][ptah], rule `design/column-alignment` | reports a narrow column in front of a wide one | new tables | the migration files |
+| [psql_tetris][ecto] | reorders the columns of an Ecto migration in `mix format` | new tables, and columns added to existing ones | Elixir |
+| [pg-schema-diff][psd] | reorders the columns while it plans a migration, unless `--data-pack-new-tables=false` | new tables | a Postgres server |
+| [pg_column_byte_packer][packer] | reorders the columns of `create_table` in ActiveRecord migrations, or the tables of a `structure.sql` | new tables, dumps | Ruby and a database connection |
+| [pg_column_tetris][tetris] | warns about a `CREATE TABLE`, or rolls it back in strict mode, and audits a database | new tables, existing tables | an extension in the database |
+| [postgres_dba][dba], report `x1` (experimental) | estimates what a better order would save | existing tables | a live database |
+| [pg-column-tetris][vscode] | reports and reorders a `CREATE TABLE` in the `.sql` files of a project | new tables | VS Code |
+| [pgtableoptimizer.com][pto] | reorders a table that you paste | one table | a browser |
 
-## Notes per tool
+[squawk][squawk], a linter for Postgres migrations, has an [open request][squawk-860] for a rule about column
+order.
 
-- **`pg_column_byte_packer`** (Braintree) — reorders columns while *generating* ActiveRecord
-  migrations. Complementary: it prevents the problem at authoring time in one ORM; rowdiet
-  lints any SQL migration set after the fact.
-- **Atlas `PG110`** — flags inefficient order, but needs a dev database to diff against; not a
-  static check.
-- **`pg_column_tetris`** — reports from inside a live installation. Useful for auditing an
-  existing database; no CI story, and `ALTER`-built layouts are out of scope.
-- **pgtableoptimizer.com** — a paste-a-table webpage. Model caveats observed as of July 2026:
-  every variable-length type (text, varchar, numeric, jsonb) is counted as a fixed 8 bytes and
-  presented indistinguishably from exact numbers; `char(n)` is counted as 1 fixed byte (it is
-  `bpchar`, a varlena); `timetz` as 8 bytes (it is 12); columns of unrecognized types —
-  including `serial` — are silently excluded from the analysis; totals omit the tuple header,
-  null bitmap, and final MAXALIGN rounding, so headline savings can overstate the real
-  data-area delta. Only the first pasted statement is analyzed. rowdiet reports two tiers
-  because varlena padding can't be known statically: estimates are labeled, not blended with
-  exact numbers.
-- **squawk** — the adjacent Postgres migration linter, focused on locking and downtime safety;
-  it has no layout rules today. A column-order check is an open feature request there
-  ([sbdchd/squawk#860](https://github.com/sbdchd/squawk/issues/860)), where the maintainer's
-  stated preference — compute type sizes statically instead of asking Postgres — is the
-  approach rowdiet implements. We intend to offer the rule upstream once rowdiet has proven
-  itself in the open.
+## Which one to use
+
+rowdiet is for the moment before a migration runs, because after that a new order is a rewrite of the table.
+It reads the whole series of migrations. So it knows the types that they define and the columns that later
+files add, and it checks only what is new.
+
+To look for waste in tables that exist, use `postgres_dba` or `pg_column_tetris` on the database. A better
+order for such a table means a copy into a new one, so the saving has to be worth that.
+
+[atlas]: https://atlasgo.io/lint/analyzers
+[atlas-lint]: https://atlasgo.io/versioned/lint
+[pilot]: https://github.com/mickelsamuel/migrationpilot
+[ptah]: https://github.com/stokaro/ptah/blob/master/docs/site/src/content/docs/reference/lint-rules.md
+[ecto]: https://hex.pm/packages/psql_tetris
+[psd]: https://github.com/stripe/pg-schema-diff
+[packer]: https://github.com/braintree/pg_column_byte_packer
+[tetris]: https://github.com/rogerwelin/pg_column_tetris
+[dba]: https://github.com/NikolayS/postgres_dba
+[vscode]: https://github.com/fazejet/pg-column-tetris
+[pto]: https://www.pgtableoptimizer.com
+[squawk]: https://github.com/sbdchd/squawk
+[squawk-860]: https://github.com/sbdchd/squawk/issues/860

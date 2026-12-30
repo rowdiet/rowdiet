@@ -1,11 +1,20 @@
 //! Type resolution: name → (typlen, typalign) storage class. Resolution order: types defined in
 //! the analyzed migration set (exact, by replaying DDL), then user-supplied assumptions, then the
-//! vendored built-in table. Unresolvable names default to (varlena, int-aligned) — CREATE TYPE's
-//! documented default alignment is int4 and varlena requires at least 4 — and are flagged, never
-//! guessed at `d` (which would fabricate waste).
+//! vendored built-in table. An unknown name is flagged, and counts as [`UNKNOWN`].
 
+use crate::Error;
+use crate::extract::written_name;
 use crate::layout::{Align, ColumnKind};
 use std::collections::BTreeMap;
+
+/// Text with the widest alignment. It adds no padding to a typical row, and no column moves across it
+/// that could make a row larger if the type needs that alignment.
+const UNKNOWN: ColumnKind = text(Align::Double);
+
+/// A type whose values can have any length.
+const fn text(align: Align) -> ColumnKind {
+    ColumnKind::Varlena { align, usual_len: None }
+}
 
 /// A type name as extracted from DDL: normalized lookup key, original display text, character
 /// typmod (varchar(n)/char(n)) and array dimensionality.
@@ -17,7 +26,7 @@ pub struct TypeRef {
     /// The full spelling as written, for reports.
     pub display: String,
     /// Declared character count of `varchar(n)`/`char(n)`; None when unlimited or not a
-    /// character type. n ≤ 31 proves short-form storage.
+    /// character type.
     pub char_len: Option<u64>,
     /// `[]` depth as written (0 = scalar); any nonzero value resolves as one array varlena —
     /// Postgres arrays share a single representation regardless of declared dimensionality.
@@ -35,7 +44,7 @@ pub enum AssumedKind {
         /// Storage alignment.
         align: Align,
     },
-    /// Variable-length, counted at long-form header size.
+    /// Variable-length.
     Varlena {
         /// Alignment of the long form.
         align: Align,
@@ -93,22 +102,15 @@ impl Catalog {
 
     /// `CREATE TYPE .. AS (..)`: composite columns are varlena, double-aligned.
     pub fn define_composite(&mut self, key: String) {
-        let kind = ColumnKind::Varlena {
-            align: Align::Double,
-            proven_short: false,
-        };
+        let kind = text(Align::Double);
         self.session.insert(key, SessionEntry { kind, known: true });
     }
 
     /// `CREATE TYPE .. AS RANGE (SUBTYPE = ..)`: d iff the subtype is d-aligned, else i (typecmds.c).
     pub fn define_range(&mut self, key: String, subtype: Option<&TypeRef>) {
-        let (align, known) = match subtype.map(|t| self.resolve(t)) {
-            Some(sub) => (range_align(sub.kind.align()), sub.known),
-            None => (Align::Int, false),
-        };
-        let kind = ColumnKind::Varlena {
-            align,
-            proven_short: false,
+        let (kind, known) = match subtype.map(|t| self.resolve(t)) {
+            Some(sub) => (text(range_align(sub.kind.align())), sub.known),
+            None => (UNKNOWN, false),
         };
         self.session.insert(key, SessionEntry { kind, known });
     }
@@ -123,16 +125,6 @@ impl Catalog {
                 known: resolved.known,
             },
         );
-    }
-
-    /// `CREATE TYPE name (INPUT = ..)` or a shell type: alignment is declared in options we do not
-    /// evaluate — keep the sound default and stay flagged.
-    pub fn define_shell(&mut self, key: String) {
-        let kind = ColumnKind::Varlena {
-            align: Align::Int,
-            proven_short: false,
-        };
-        self.session.insert(key, SessionEntry { kind, known: false });
     }
 
     /// `DROP TYPE`: forgets a session definition. Names not session-defined (assumed or
@@ -154,22 +146,28 @@ impl Catalog {
     /// element type is, and `known` tracks the element.
     pub fn resolve(&self, t: &TypeRef) -> Resolved {
         if t.dims > 0 {
-            let elem = self.resolve_scalar(&t.key, None);
-            let kind = ColumnKind::Varlena {
-                align: range_align(elem.kind.align()),
-                proven_short: false,
-            };
-            return Resolved {
-                kind,
-                known: elem.known,
-                implicit_not_null: false,
-            };
+            return self.resolve_array(&t.key);
         }
-        self.resolve_scalar(&t.key, t.char_len)
+        let scalar = self.resolve_scalar(&t.key, t.char_len);
+        match t.key.strip_prefix('_') {
+            // Postgres names the type of `text[]` `_text`.
+            Some(element) if !scalar.known => self.resolve_array(element),
+            _ => scalar,
+        }
+    }
+
+    fn resolve_array(&self, element: &str) -> Resolved {
+        let element = self.resolve_scalar(element, None);
+        Resolved {
+            kind: text(range_align(element.kind.align())),
+            known: element.known,
+            implicit_not_null: false,
+        }
     }
 
     fn resolve_scalar(&self, key: &str, char_len: Option<u64>) -> Resolved {
-        if let Some(entry) = self.session.get(key) {
+        let described = |entry: &&SessionEntry| entry.known || !self.assume.contains_key(key);
+        if let Some(entry) = self.session.get(key).filter(described) {
             return Resolved {
                 kind: entry.kind,
                 known: entry.known,
@@ -182,10 +180,7 @@ impl Catalog {
                     len: *len,
                     align: *align,
                 },
-                AssumedKind::Varlena { align } => ColumnKind::Varlena {
-                    align: *align,
-                    proven_short: false,
-                },
+                AssumedKind::Varlena { align } => text(*align),
             };
             return Resolved {
                 kind,
@@ -196,10 +191,7 @@ impl Catalog {
         match builtin(key, char_len) {
             Some(resolved) => resolved,
             None => Resolved {
-                kind: ColumnKind::Varlena {
-                    align: Align::Int,
-                    proven_short: false,
-                },
+                kind: UNKNOWN,
                 known: false,
                 implicit_not_null: false,
             },
@@ -207,43 +199,38 @@ impl Catalog {
     }
 }
 
-/// Parse a `NAME=varlena:ALIGN` / `NAME=fixed:LEN:ALIGN` assumption spec (align c|s|i|d).
-/// Shared by the CLI `--assume-type` flag and the wasm module's JSON config.
-pub fn parse_assume_spec(spec: &str) -> Result<(String, AssumedKind), String> {
-    let usage = || format!("assume-type `{spec}`: expected NAME=varlena:ALIGN or NAME=fixed:LEN:ALIGN");
-    let (name, rest) = spec.split_once('=').ok_or_else(usage)?;
-    let parts: Vec<&str> = rest.split(':').collect();
-    let kind = match parts.as_slice() {
-        ["varlena", align] => AssumedKind::Varlena {
-            align: parse_align(align)?,
-        },
-        ["fixed", len, align] => {
-            let len: u64 = len
-                .parse()
-                .map_err(|_| format!("assume-type `{spec}`: bad length `{len}`"))?;
-            // pg_type.typlen is an int2; anything outside 1..=32767 is not a Postgres type and
-            // would corrupt the offset walk (a huge value overflows it).
-            if !(1..=32767).contains(&len) {
-                return Err(format!("assume-type `{spec}`: length must be 1..=32767, got {len}"));
-            }
-            AssumedKind::Fixed {
-                len,
-                align: parse_align(align)?,
-            }
-        }
-        _ => return Err(usage()),
-    };
-    Ok((name.trim().to_lowercase(), kind))
-}
-
-fn parse_align(s: &str) -> Result<Align, String> {
-    match s {
+/// Parse a `NAME=varlena:ALIGN` / `NAME=fixed:LEN:ALIGN` assumption spec (align c|s|i|d). The name is
+/// read as in the DDL: a schema in front of it is dropped, and only quotes keep its upper case. Shared
+/// by the CLI `--assume-type` flag and the wasm module's JSON config.
+///
+/// # Errors
+///
+/// What is wrong with the spec.
+pub fn parse_assume_spec(spec: &str) -> Result<(String, AssumedKind), Error> {
+    let wrong = |what: &str| Error(format!("assume-type `{spec}`: {what}"));
+    let align = |name: &str| match name {
         "c" | "char" => Ok(Align::Char),
         "s" | "short" => Ok(Align::Short),
         "i" | "int" => Ok(Align::Int),
         "d" | "double" => Ok(Align::Double),
-        other => Err(format!("bad alignment `{other}` (use c|s|i|d)")),
-    }
+        _ => Err(wrong("the alignment must be c, s, i or d")),
+    };
+    let usage = || wrong("expected NAME=varlena:ALIGN or NAME=fixed:LEN:ALIGN");
+    let (name, storage) = spec.split_once('=').ok_or_else(usage)?;
+    let kind = match storage.split(':').collect::<Vec<_>>().as_slice() {
+        ["varlena", name] => AssumedKind::Varlena { align: align(name)? },
+        ["fixed", len, name] => {
+            // pg_type.typlen is an int2, and a huge value would overflow the offset walk.
+            let len = len.parse().ok().filter(|len| (1..=32767).contains(len));
+            AssumedKind::Fixed {
+                len: len.ok_or_else(|| wrong("the length must be 1 to 32767"))?,
+                align: align(name)?,
+            }
+        }
+        _ => return Err(usage()),
+    };
+    let name = written_name(name.trim()).key;
+    Ok((name.rsplit('.').next().unwrap_or(&name).to_string(), kind))
 }
 
 /// Arrays and ranges alike: d iff the element/subtype is d-aligned, else i.
@@ -265,10 +252,7 @@ fn builtin(key: &str, char_len: Option<u64>) -> Option<Resolved> {
     };
     let varlena = |align| {
         Some(Resolved {
-            kind: ColumnKind::Varlena {
-                align,
-                proven_short: false,
-            },
+            kind: text(align),
             known: true,
             implicit_not_null: false,
         })
@@ -291,7 +275,8 @@ fn builtin(key: &str, char_len: Option<u64>) -> Option<Resolved> {
         "float4" => fixed(4, Align::Int),
         "float8" => fixed(8, Align::Double),
         "money" => fixed(8, Align::Double),
-        "oid" | "regclass" => fixed(4, Align::Int),
+        "oid" | "xid" | "cid" | "regclass" | "regcollation" | "regconfig" | "regdictionary" | "regnamespace"
+        | "regoper" | "regoperator" | "regproc" | "regprocedure" | "regrole" | "regtype" => fixed(4, Align::Int),
         "date" => fixed(4, Align::Int),
         "time" => fixed(8, Align::Double),
         "timetz" => fixed(12, Align::Double),
@@ -302,24 +287,22 @@ fn builtin(key: &str, char_len: Option<u64>) -> Option<Resolved> {
         "macaddr8" => fixed(8, Align::Int),
         "name" => fixed(64, Align::Char),
         "point" => fixed(16, Align::Double),
-        "numeric" | "text" | "bytea" | "json" | "jsonb" | "xml" | "inet" | "cidr" | "bit" | "varbit" => {
-            varlena(Align::Int)
-        }
-        // typmod can PROVE short form: n <= 31 chars is at most 4*31+1 = 125 bytes even in
-        // worst-case UTF-8, under the 127-byte short-varlena limit — stored unaligned.
-        "varchar" | "bpchar" => Some(Resolved {
+        "tid" => fixed(6, Align::Short),
+        "numeric" | "text" | "varchar" | "bytea" | "json" | "jsonb" | "jsonpath" | "xml" | "inet" | "cidr" | "bit"
+        | "varbit" | "refcursor" | "int2vector" | "oidvector" => varlena(Align::Int),
+        // Filled up with blanks to n characters, behind a 1-byte header as long as n is at most 126.
+        "bpchar" => Some(Resolved {
             kind: ColumnKind::Varlena {
                 align: Align::Int,
-                proven_short: char_len.is_some_and(|n| n <= 31),
+                usual_len: char_len.filter(|&n| n <= 126).map(|n| n + 1),
             },
             known: true,
             implicit_not_null: false,
         }),
-        // Standard pg_type.dat values, not independently re-verified.
         "lseg" | "box" => fixed(32, Align::Double),
         "line" | "circle" => fixed(24, Align::Double),
-        "pg_lsn" => fixed(8, Align::Double),
-        "path" | "polygon" => varlena(Align::Double),
+        "pg_lsn" | "xid8" => fixed(8, Align::Double),
+        "path" | "polygon" | "pg_snapshot" | "txid_snapshot" => varlena(Align::Double),
         "tsvector" | "tsquery" => varlena(Align::Int),
         "int4range" | "numrange" | "daterange" | "int4multirange" | "nummultirange" | "datemultirange" => {
             varlena(Align::Int)
@@ -333,16 +316,13 @@ fn builtin(key: &str, char_len: Option<u64>) -> Option<Resolved> {
         "smallserial" | "serial2" => serial(2, Align::Short),
         // Curated extension types, verified against their CREATE TYPE definitions (pgvector
         // sql/vector.sql; contrib citext/hstore/ltree; contrib cube; PostGIS postgis.sql.in and
-        // geography.sql.in). The int-aligned group declares no ALIGNMENT and takes CREATE TYPE's
-        // int4 default — same storage class as the unknown-type assumption, verified rather than
-        // assumed. The double-aligned group declares `alignment = double`, which changes where
-        // these cluster among varlenas — the entries that alter numbers, not just confidence.
+        // geography.sql.in). The first group declares no ALIGNMENT and takes CREATE TYPE's int4
+        // default, the second declares `alignment = double`.
         "citext" | "hstore" | "vector" | "halfvec" | "sparsevec" | "ltree" | "lquery" | "ltxtquery" => {
             varlena(Align::Int)
         }
         "geometry" | "geography" | "cube" => varlena(Align::Double),
-        // PostGIS box3d: fixed 52 bytes, double-aligned — irregular (52 % 8 != 0), so the
-        // exact-search places it at the end of its alignment group.
+        // PostGIS.
         "box3d" => fixed(52, Align::Double),
         _ => None,
     }

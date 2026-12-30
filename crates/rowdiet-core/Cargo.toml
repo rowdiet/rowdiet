@@ -1,6 +1,6 @@
 [package]
 name = "rowdiet-core"
-description = "Static analysis of Postgres migration DDL for alignment-padding waste (column tetris): exact fixed-width layout math, labeled varlena bounds, suggested column order"
+description = "Finds the columns that Postgres migrations put in a wasteful order (alignment padding, column tetris), without a database"
 keywords = ["postgres", "padding", "alignment", "migration", "lint"]
 categories = ["development-tools", "database"]
 version.workspace = true
@@ -10,7 +10,6 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
-# Private for now — flip when shipping to crates.io.
 
 [dependencies]
 sqlparser.workspace = true
