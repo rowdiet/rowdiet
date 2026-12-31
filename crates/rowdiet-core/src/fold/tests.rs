@@ -244,19 +244,6 @@ fn a_change_to_a_missing_column_is_noted() {
 }
 
 #[test]
-fn serial_column_is_not_null() {
-    let (tables, _) = folded(&["CREATE TABLE t (id bigserial, x int)"]);
-    assert!(tables[0].columns[0].not_null);
-    assert_eq!(
-        tables[0].columns[0].kind,
-        ColumnKind::Fixed {
-            len: 8,
-            align: Align::Double
-        }
-    );
-}
-
-#[test]
 fn older_migrations_leave_no_notes() {
     let mut folder = Folder::new(BTreeMap::new());
     for (new, sql) in [

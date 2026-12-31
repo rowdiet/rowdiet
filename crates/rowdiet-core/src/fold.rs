@@ -3,7 +3,7 @@
 //! type/nullability changes edit in place. What each new migration adds comes out as
 //! [`Addition`]s, and what the model cannot absorb as [`Note`]s.
 
-use crate::catalog::{AssumedKind, Catalog, Resolved, TypeRef};
+use crate::catalog::{Catalog, TypeRef, UNKNOWN};
 use crate::extract::{CreateTable, DdlOp, RawColumn, RawName, Sniff, spelled};
 use crate::layout::{self, Align, ColumnKind, Offsets, Place, Reorder, walk};
 use std::collections::{BTreeMap, BTreeSet};
@@ -338,7 +338,7 @@ pub struct Folder {
 
 impl Folder {
     /// A folder with an empty model; `assume` seeds the type catalog's user layer.
-    pub fn new(assume: BTreeMap<String, AssumedKind>) -> Self {
+    pub fn new(assume: BTreeMap<String, ColumnKind>) -> Self {
         Self {
             catalog: Catalog::new(assume),
             order: Vec::new(),
@@ -731,12 +731,12 @@ impl Folder {
     }
 
     fn set_column_type(&mut self, table: RawName, column: String, type_ref: TypeRef, origin: &Origin) {
-        let resolved = self.resolve_type(&type_ref, origin);
+        let kind = self.resolve_type(&type_ref, origin);
         let entry = self.altered_table(&table, origin);
         match entry.columns.iter_mut().find(|c| c.key == column) {
             Some(col) => {
-                col.kind = resolved.kind;
-                col.known_type = resolved.known;
+                col.kind = kind.unwrap_or(UNKNOWN);
+                col.known_type = kind.is_some();
                 col.type_display = type_ref.display;
                 entry.change();
             }
@@ -818,24 +818,24 @@ impl Folder {
     }
 
     fn resolve_column(&mut self, raw: RawColumn, origin: &Origin) -> FoldedColumn {
-        let resolved = self.resolve_type(&raw.type_ref, origin);
+        let kind = self.resolve_type(&raw.type_ref, origin);
         FoldedColumn {
             display: raw.display,
             key: raw.key,
             type_display: raw.type_ref.display,
-            kind: resolved.kind,
-            known_type: resolved.known,
-            not_null: raw.not_null || resolved.implicit_not_null,
+            kind: kind.unwrap_or(UNKNOWN),
+            known_type: kind.is_some(),
+            not_null: raw.not_null,
             generated: raw.generated,
             added_by: None,
             slot: 0,
         }
     }
 
-    fn resolve_type(&mut self, type_ref: &TypeRef, origin: &Origin) -> Resolved {
-        let resolved = self.catalog.resolve(type_ref);
-        if resolved.known || !self.judging {
-            return resolved;
+    fn resolve_type(&mut self, type_ref: &TypeRef, origin: &Origin) -> Option<ColumnKind> {
+        let kind = self.catalog.resolve(type_ref);
+        if kind.is_some() || !self.judging {
+            return kind;
         }
         self.warned.insert(origin.source.clone());
         if self.unknown_types_noted.insert(type_ref.key.clone()) {
@@ -846,7 +846,7 @@ impl Folder {
             );
             self.note(origin, NoteKind::UnknownType, detail);
         }
-        resolved
+        None
     }
 
     fn note(&mut self, origin: &Origin, kind: NoteKind, detail: String) {

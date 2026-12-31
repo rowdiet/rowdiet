@@ -11,20 +11,13 @@ fn t(key: &str) -> TypeRef {
 
 fn tn(key: &str, n: u64) -> TypeRef {
     TypeRef {
-        key: key.into(),
-        display: format!("{key}({n})"),
         char_len: Some(n),
-        dims: 0,
+        ..t(key)
     }
 }
 
 fn arr(key: &str, dims: u8) -> TypeRef {
-    TypeRef {
-        key: key.into(),
-        display: format!("{key}[]"),
-        char_len: None,
-        dims,
-    }
+    TypeRef { dims, ..t(key) }
 }
 
 fn cat() -> Catalog {
@@ -32,44 +25,10 @@ fn cat() -> Catalog {
 }
 
 #[test]
-fn verified_builtins() {
-    assert_eq!(
-        cat().resolve(&t("uuid")).kind,
-        ColumnKind::Fixed {
-            len: 16,
-            align: Align::Char
-        }
-    );
-    assert_eq!(
-        cat().resolve(&t("int8")).kind,
-        ColumnKind::Fixed {
-            len: 8,
-            align: Align::Double
-        }
-    );
-    assert_eq!(
-        cat().resolve(&t("bool")).kind,
-        ColumnKind::Fixed {
-            len: 1,
-            align: Align::Char
-        }
-    );
-    assert_eq!(
-        cat().resolve(&t("numeric")).kind,
-        ColumnKind::Varlena {
-            align: Align::Int,
-            usual_len: None
-        }
-    );
-    assert!(cat().resolve(&t("inet")).known);
-    assert!(!cat().resolve(&t("inet")).kind.is_fixed());
-}
-
-#[test]
 fn only_a_char_has_a_usual_length() {
-    let usual_len = |t: &TypeRef| match cat().resolve(t).kind {
-        ColumnKind::Varlena { usual_len, .. } => usual_len,
-        ColumnKind::Fixed { .. } => panic!("{t:?} is a text"),
+    let usual_len = |t: &TypeRef| match cat().resolve(t) {
+        Some(ColumnKind::Varlena { usual_len, .. }) => usual_len,
+        other => panic!("{t:?} is a text, not {other:?}"),
     };
     // What pg_column_size says on Postgres 16; char(127) needs a header of 4 bytes, which is aligned.
     assert_eq!(usual_len(&tn("bpchar", 1)), Some(2));
@@ -81,74 +40,22 @@ fn only_a_char_has_a_usual_length() {
 }
 
 #[test]
-fn quoted_char_byte_type() {
-    assert_eq!(
-        cat().resolve(&t("pgchar")).kind,
-        ColumnKind::Fixed {
-            len: 1,
-            align: Align::Char
-        }
-    );
-}
-
-#[test]
 fn arrays_follow_element_alignment() {
-    assert_eq!(
-        cat().resolve(&arr("int8", 1)).kind,
-        ColumnKind::Varlena {
-            align: Align::Double,
-            usual_len: None
-        }
-    );
-    assert_eq!(
-        cat().resolve(&arr("text", 1)).kind,
-        ColumnKind::Varlena {
-            align: Align::Int,
-            usual_len: None
-        }
-    );
-    assert_eq!(
-        cat().resolve(&arr("float8", 2)).kind,
-        ColumnKind::Varlena {
-            align: Align::Double,
-            usual_len: None
-        }
-    );
-    let unknown_elem = cat().resolve(&arr("nope", 1));
-    assert_eq!(
-        unknown_elem.kind,
-        ColumnKind::Varlena {
-            align: Align::Double,
-            usual_len: None
-        }
-    );
-    assert!(!unknown_elem.known);
+    assert_eq!(cat().resolve(&arr("int8", 1)), Some(text(Align::Double)));
+    assert_eq!(cat().resolve(&arr("text", 1)), Some(text(Align::Int)));
+    assert_eq!(cat().resolve(&arr("float8", 2)), Some(text(Align::Double)));
 }
 
 #[test]
-fn serial_implies_not_null() {
-    let r = cat().resolve(&t("bigserial"));
-    assert_eq!(
-        r.kind,
-        ColumnKind::Fixed {
-            len: 8,
-            align: Align::Double
-        }
-    );
-    assert!(r.implicit_not_null);
-    assert!(cat().resolve(&t("serial")).implicit_not_null);
-    assert!(!cat().resolve(&t("int4")).implicit_not_null);
-}
-
-#[test]
-fn an_unknown_type_may_need_any_alignment() {
+fn a_type_over_an_unknown_one_is_unknown() {
     let mut c = cat();
     c.define_range("no_subtype".into(), None);
     c.define_range("odd_subtype".into(), Some(&t("wat_type")));
-    for key in ["wat_type", "no_subtype", "odd_subtype"] {
-        let r = c.resolve(&t(key));
-        assert_eq!(r.kind, UNKNOWN, "{key}");
-        assert!(!r.known, "{key}");
+    // The schema is gone from `app.money`, and the built-in one is another type.
+    c.define_domain("money".into(), &t("wat_type"));
+    for key in ["wat_type", "_wat_type", "no_subtype", "odd_subtype", "money"] {
+        assert_eq!(c.resolve(&t(key)), None, "{key}");
+        assert_eq!(c.resolve(&arr(key, 1)), None, "{key}[]");
     }
 }
 
@@ -161,36 +68,21 @@ fn an_underscore_names_the_array_of_a_type() {
         ("_text", text(Align::Int)),
         ("_int8", text(Align::Double)),
         ("_mood", text(Align::Int)),
-        (
-            "_own",
-            ColumnKind::Fixed {
-                len: 4,
-                align: Align::Int,
-            },
-        ),
+        ("_own", fixed(4, Align::Int)),
     ] {
-        let resolved = c.resolve(&t(key));
-        assert_eq!((resolved.kind, resolved.known), (kind, true), "{key}");
+        assert_eq!(c.resolve(&t(key)), Some(kind), "{key}");
     }
-    let unknown = c.resolve(&t("_wat"));
-    assert_eq!((unknown.kind, unknown.known), (UNKNOWN, false));
 }
 
 #[test]
 fn assume_specs_parse() {
     assert_eq!(
         parse_assume_spec("vector=varlena:d").unwrap(),
-        ("vector".to_string(), AssumedKind::Varlena { align: Align::Double })
+        ("vector".to_string(), text(Align::Double))
     );
     assert_eq!(
         parse_assume_spec("Foo=fixed:16:c").unwrap(),
-        (
-            "foo".to_string(),
-            AssumedKind::Fixed {
-                len: 16,
-                align: Align::Char
-            }
-        )
+        ("foo".to_string(), fixed(16, Align::Char))
     );
     // The DDL names the type without its schema too, and keeps the case of a quoted name.
     for (spelling, name) in [
@@ -210,57 +102,12 @@ fn assume_specs_parse() {
     ] {
         for name in names {
             let spec = parse_assume_spec(&format!("x=varlena:{name}"));
-            assert_eq!(spec, Ok(("x".to_string(), AssumedKind::Varlena { align })));
+            assert_eq!(spec, Ok(("x".to_string(), text(align))));
         }
     }
     assert!(parse_assume_spec("nope").is_err());
     assert!(parse_assume_spec("x=fixed:banana:c").is_err());
     assert!(parse_assume_spec("x=varlena:z").is_err());
-}
-
-#[test]
-fn curated_extension_types_are_verified() {
-    for key in [
-        "citext",
-        "hstore",
-        "vector",
-        "halfvec",
-        "sparsevec",
-        "ltree",
-        "lquery",
-        "ltxtquery",
-    ] {
-        let r = cat().resolve(&t(key));
-        assert_eq!(
-            r.kind,
-            ColumnKind::Varlena {
-                align: Align::Int,
-                usual_len: None
-            },
-            "{key}"
-        );
-        assert!(r.known, "{key}");
-    }
-    for key in ["geometry", "geography", "cube"] {
-        let r = cat().resolve(&t(key));
-        assert_eq!(
-            r.kind,
-            ColumnKind::Varlena {
-                align: Align::Double,
-                usual_len: None
-            },
-            "{key}"
-        );
-        assert!(r.known, "{key}");
-    }
-    let box3d = cat().resolve(&t("box3d"));
-    assert_eq!(
-        box3d.kind,
-        ColumnKind::Fixed {
-            len: 52,
-            align: Align::Double
-        }
-    );
 }
 
 /// Every builtin entry, asserted against pg_type.dat facts stated independently of the source
@@ -269,8 +116,6 @@ fn curated_extension_types_are_verified() {
 /// exactly that — deleted arms for money/date/interval/… survived the suite).
 #[test]
 fn builtin_table_is_pinned_entry_by_entry() {
-    let fixed = |len, align| ColumnKind::Fixed { len, align };
-    let varlena = |align| ColumnKind::Varlena { align, usual_len: None };
     let expectations: &[(&str, ColumnKind)] = &[
         ("bool", fixed(1, Align::Char)),
         ("pgchar", fixed(1, Align::Char)),
@@ -319,142 +164,84 @@ fn builtin_table_is_pinned_entry_by_entry() {
         ("smallserial", fixed(2, Align::Short)),
         ("serial2", fixed(2, Align::Short)),
         ("box3d", fixed(52, Align::Double)),
-        ("numeric", varlena(Align::Int)),
-        ("text", varlena(Align::Int)),
-        ("bytea", varlena(Align::Int)),
-        ("json", varlena(Align::Int)),
-        ("jsonb", varlena(Align::Int)),
-        ("jsonpath", varlena(Align::Int)),
-        ("refcursor", varlena(Align::Int)),
-        ("int2vector", varlena(Align::Int)),
-        ("oidvector", varlena(Align::Int)),
-        ("xml", varlena(Align::Int)),
-        ("inet", varlena(Align::Int)),
-        ("cidr", varlena(Align::Int)),
-        ("bit", varlena(Align::Int)),
-        ("varbit", varlena(Align::Int)),
-        ("varchar", varlena(Align::Int)),
-        ("bpchar", varlena(Align::Int)),
-        ("tsvector", varlena(Align::Int)),
-        ("tsquery", varlena(Align::Int)),
-        ("int4range", varlena(Align::Int)),
-        ("numrange", varlena(Align::Int)),
-        ("daterange", varlena(Align::Int)),
-        ("int4multirange", varlena(Align::Int)),
-        ("nummultirange", varlena(Align::Int)),
-        ("datemultirange", varlena(Align::Int)),
-        ("int8range", varlena(Align::Double)),
-        ("tsrange", varlena(Align::Double)),
-        ("tstzrange", varlena(Align::Double)),
-        ("int8multirange", varlena(Align::Double)),
-        ("tsmultirange", varlena(Align::Double)),
-        ("tstzmultirange", varlena(Align::Double)),
-        ("path", varlena(Align::Double)),
-        ("polygon", varlena(Align::Double)),
-        ("pg_snapshot", varlena(Align::Double)),
-        ("txid_snapshot", varlena(Align::Double)),
-        ("citext", varlena(Align::Int)),
-        ("hstore", varlena(Align::Int)),
-        ("vector", varlena(Align::Int)),
-        ("halfvec", varlena(Align::Int)),
-        ("sparsevec", varlena(Align::Int)),
-        ("ltree", varlena(Align::Int)),
-        ("lquery", varlena(Align::Int)),
-        ("ltxtquery", varlena(Align::Int)),
-        ("geometry", varlena(Align::Double)),
-        ("geography", varlena(Align::Double)),
-        ("cube", varlena(Align::Double)),
+        ("numeric", text(Align::Int)),
+        ("text", text(Align::Int)),
+        ("bytea", text(Align::Int)),
+        ("json", text(Align::Int)),
+        ("jsonb", text(Align::Int)),
+        ("jsonpath", text(Align::Int)),
+        ("refcursor", text(Align::Int)),
+        ("int2vector", text(Align::Int)),
+        ("oidvector", text(Align::Int)),
+        ("xml", text(Align::Int)),
+        ("inet", text(Align::Int)),
+        ("cidr", text(Align::Int)),
+        ("bit", text(Align::Int)),
+        ("varbit", text(Align::Int)),
+        ("varchar", text(Align::Int)),
+        ("bpchar", text(Align::Int)),
+        ("tsvector", text(Align::Int)),
+        ("tsquery", text(Align::Int)),
+        ("int4range", text(Align::Int)),
+        ("numrange", text(Align::Int)),
+        ("daterange", text(Align::Int)),
+        ("int4multirange", text(Align::Int)),
+        ("nummultirange", text(Align::Int)),
+        ("datemultirange", text(Align::Int)),
+        ("int8range", text(Align::Double)),
+        ("tsrange", text(Align::Double)),
+        ("tstzrange", text(Align::Double)),
+        ("int8multirange", text(Align::Double)),
+        ("tsmultirange", text(Align::Double)),
+        ("tstzmultirange", text(Align::Double)),
+        ("path", text(Align::Double)),
+        ("polygon", text(Align::Double)),
+        ("pg_snapshot", text(Align::Double)),
+        ("txid_snapshot", text(Align::Double)),
+        ("citext", text(Align::Int)),
+        ("hstore", text(Align::Int)),
+        ("vector", text(Align::Int)),
+        ("halfvec", text(Align::Int)),
+        ("sparsevec", text(Align::Int)),
+        ("ltree", text(Align::Int)),
+        ("lquery", text(Align::Int)),
+        ("ltxtquery", text(Align::Int)),
+        ("geometry", text(Align::Double)),
+        ("geography", text(Align::Double)),
+        ("cube", text(Align::Double)),
     ];
     for (key, expected) in expectations {
-        let resolved = cat().resolve(&t(key));
-        assert_eq!(resolved.kind, *expected, "{key}");
-        assert!(resolved.known, "{key}");
-        let serial_family = key.contains("serial");
-        assert_eq!(resolved.implicit_not_null, serial_family, "{key}");
+        assert_eq!(cat().resolve(&t(key)), Some(*expected), "{key}");
     }
 }
 
 #[test]
 fn assume_map_overrides_builtin() {
-    let mut assume = BTreeMap::new();
-    assume.insert("citext".to_string(), AssumedKind::Varlena { align: Align::Int });
-    assume.insert(
-        "vector".to_string(),
-        AssumedKind::Fixed {
-            len: 16,
-            align: Align::Double,
-        },
-    );
-    let c = Catalog::new(assume);
-    assert!(c.resolve(&t("citext")).known);
-    assert_eq!(
-        c.resolve(&t("vector")).kind,
-        ColumnKind::Fixed {
-            len: 16,
-            align: Align::Double
-        }
-    );
+    let assume = [("citext", text(Align::Int)), ("vector", fixed(16, Align::Double))];
+    let c = Catalog::new(assume.map(|(name, kind)| (name.to_string(), kind)).into());
+    for (name, kind) in assume {
+        assert_eq!(c.resolve(&t(name)), Some(kind), "{name}");
+    }
 }
 
 #[test]
 fn session_types() {
     let mut c = cat();
     c.define_enum("status".into());
-    assert_eq!(
-        c.resolve(&t("status")).kind,
-        ColumnKind::Fixed {
-            len: 4,
-            align: Align::Int
-        }
-    );
-    assert!(c.resolve(&t("status")).known);
     c.define_composite("pair".into());
-    assert_eq!(
-        c.resolve(&t("pair")).kind,
-        ColumnKind::Varlena {
-            align: Align::Double,
-            usual_len: None
-        }
-    );
-    assert!(c.resolve(&t("pair")).known);
     c.define_range("bigrange".into(), Some(&t("int8")));
-    assert_eq!(
-        c.resolve(&t("bigrange")).kind,
-        ColumnKind::Varlena {
-            align: Align::Double,
-            usual_len: None
-        }
-    );
     c.define_range("textrange".into(), Some(&t("text")));
-    assert_eq!(
-        c.resolve(&t("textrange")).kind,
-        ColumnKind::Varlena {
-            align: Align::Int,
-            usual_len: None
-        }
-    );
     c.define_domain("code".into(), &tn("bpchar", 3));
-    assert_eq!(
-        c.resolve(&t("code")).kind,
-        ColumnKind::Varlena {
-            align: Align::Int,
-            usual_len: Some(4)
-        }
-    );
+    assert_eq!(c.resolve(&t("status")), Some(fixed(4, Align::Int)));
+    assert_eq!(c.resolve(&arr("status", 1)), Some(text(Align::Int)));
+    assert_eq!(c.resolve(&t("pair")), Some(text(Align::Double)));
+    assert_eq!(c.resolve(&t("bigrange")), Some(text(Align::Double)));
+    assert_eq!(c.resolve(&t("textrange")), Some(text(Align::Int)));
+    let char_3 = ColumnKind::Varlena {
+        align: Align::Int,
+        usual_len: Some(4),
+    };
+    assert_eq!(c.resolve(&t("code")), Some(char_3));
     c.drop_type("status");
-    assert!(!c.resolve(&t("status")).known);
-}
-
-#[test]
-fn enum_array_is_int_aligned_varlena() {
-    let mut c = cat();
-    c.define_enum("status".into());
-    assert_eq!(
-        c.resolve(&arr("status", 1)).kind,
-        ColumnKind::Varlena {
-            align: Align::Int,
-            usual_len: None
-        }
-    );
-    assert!(c.resolve(&arr("status", 1)).known);
+    assert_eq!(c.resolve(&t("status")), None);
 }

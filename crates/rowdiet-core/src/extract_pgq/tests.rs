@@ -108,6 +108,12 @@ fn not_null_detection() {
     );
     let nn: Vec<bool> = cols.iter().map(|c| c.not_null).collect();
     assert_eq!(nn, vec![true, false, true, true, false]);
+    for serial in ["smallserial", "serial2", "serial", "serial4", "bigserial", "serial8"] {
+        assert!(
+            create_columns(&format!("CREATE TABLE t (id {serial})"))[0].not_null,
+            "{serial}"
+        );
+    }
 }
 
 #[test]

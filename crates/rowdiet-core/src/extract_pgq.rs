@@ -140,6 +140,8 @@ fn pk_keys(c: &pb::Constraint) -> Vec<String> {
 }
 
 fn map_column(cd: &pb::ColumnDef) -> Option<RawColumn> {
+    const SERIALS: [&str; 6] = ["smallserial", "serial2", "serial", "serial4", "bigserial", "serial8"];
+    let type_ref = map_type(cd.type_name.as_ref()?);
     let constrained = |types: &[pb::ConstrType]| {
         cd.constraints.iter().any(|n| match n.node.as_ref() {
             Some(NodeEnum::Constraint(c)) => types.contains(&c.contype()),
@@ -149,12 +151,13 @@ fn map_column(cd: &pb::ColumnDef) -> Option<RawColumn> {
     Some(RawColumn {
         display: spelled(&cd.colname),
         key: cd.colname.clone(),
-        type_ref: map_type(cd.type_name.as_ref()?),
-        not_null: constrained(&[
-            pb::ConstrType::ConstrNotnull,
-            pb::ConstrType::ConstrPrimary,
-            pb::ConstrType::ConstrIdentity,
-        ]),
+        not_null: SERIALS.contains(&type_ref.display.as_str())
+            || constrained(&[
+                pb::ConstrType::ConstrNotnull,
+                pb::ConstrType::ConstrPrimary,
+                pb::ConstrType::ConstrIdentity,
+            ]),
+        type_ref,
         generated: constrained(&[pb::ConstrType::ConstrGenerated]),
     })
 }

@@ -199,7 +199,8 @@ Like the command, `rowdiet-core` needs a C compiler and libclang. For WebAssembl
   unknown key in the input is an error.
 - **Library.** `analysis.findings` replaces `worst_avoidable()` and `gated_tables()`. `analyze_sources`
   returns a `Result`, and `analyze_dir` fails on a folder without SQL files. The feature `pg-exact` and
-  `ParserBackend` are gone, because the grammar of PostgreSQL is the only parser.
+  `ParserBackend` are gone, because the grammar of PostgreSQL is the only parser. `Config::assume` takes what
+  `parse_assume_spec` returns, a `ColumnKind`, and `AssumedKind` is gone.
 
 ## Other tools
 

@@ -118,10 +118,10 @@ fn unknown_type_assumed_and_teachable() {
     let t = &analysis.tables[0];
     assert_eq!(t.assumed_types, vec!["wat_type(768)"]);
     assert!(analysis.notes.iter().any(|n| n.kind == NoteKind::UnknownType));
-    let mut config = Config::default();
-    config
-        .assume
-        .insert("wat_type".into(), AssumedKind::Varlena { align: Align::Double });
+    let config = Config {
+        assume: [parse_assume_spec("wat_type=varlena:d").unwrap()].into(),
+        after: None,
+    };
     let taught = analyze_sources(&[src("V1__v.sql", sql)], &config).unwrap();
     assert!(taught.tables[0].assumed_types.is_empty());
     assert!(taught.notes.is_empty());

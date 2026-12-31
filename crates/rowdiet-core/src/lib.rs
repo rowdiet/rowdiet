@@ -34,7 +34,7 @@ mod series;
 mod split;
 mod version;
 
-pub use catalog::{AssumedKind, parse_assume_spec};
+pub use catalog::parse_assume_spec;
 pub use fold::{Note, NoteKind, Origin};
 pub use layout::{Align, ColumnKind, Tier};
 pub use report::{Analysis, Checked, ColumnReport, Finding, OrderStats, TableReport};
@@ -62,8 +62,9 @@ pub struct Config {
     /// Check only the migrations after this version. The others have run already, and so have those
     /// without a version; they still shape the tables that the checked ones alter.
     pub after: Option<Version>,
-    /// Storage assumptions for type names the analyzer cannot resolve from DDL (extension types).
-    pub assume: BTreeMap<String, AssumedKind>,
+    /// Storage assumptions for type names the analyzer cannot resolve from DDL (extension types), as
+    /// [`parse_assume_spec`] reads them.
+    pub assume: BTreeMap<String, ColumnKind>,
 }
 
 /// One SQL input, typically a migration file.
