@@ -112,8 +112,10 @@ pub struct FoldedColumn {
     pub kind: ColumnKind,
     /// Declared or implied NOT NULL (explicit, PRIMARY KEY, identity, serial).
     pub not_null: bool,
-    /// Computed from other columns.
-    pub generated: bool,
+    /// The columns in front of it stay there, because a generated column needs those that it uses. An ALTER TABLE adds
+    /// its columns one by one, so this is set for the generated column itself. A CREATE TABLE takes any order, so there
+    /// it is set for the first column of a later statement.
+    pub begins_list: bool,
     /// The statement of the current migration that added the column. None for older columns, for
     /// those copied from another table, and when the statement carries `rowdiet:ignore`.
     pub(crate) added_by: Option<Origin>,
@@ -146,6 +148,8 @@ pub struct FoldedTable {
     id: usize,
     /// It has a readable CREATE. Without one it holds the columns that the migrations add to it.
     created: bool,
+    /// Its CREATE has a generated column, and no later statement has added a column.
+    next_begins_list: bool,
     stage: Stage,
 }
 
@@ -228,12 +232,10 @@ impl FoldedTable {
         } else {
             Offsets::ROW_START
         };
-        // An ALTER TABLE adds its columns one by one, so a generated one has to come after those it uses.
-        let depends = |column: &FoldedColumn| column.generated && column.added_by.as_ref() != Some(&self.origin);
         let unread = |a: usize, b: usize| self.unread.iter().any(|slot| (a + 1..=b).contains(slot));
         for run in self
             .columns
-            .chunk_by(|a, b| a.added_by.is_some() == b.added_by.is_some() && !depends(b) && !unread(a.slot, b.slot))
+            .chunk_by(|a, b| a.added_by.is_some() == b.added_by.is_some() && !b.begins_list && !unread(a.slot, b.slot))
         {
             if let Some(origin) = &run[0].added_by {
                 let place = if new_table {
@@ -249,7 +251,6 @@ impl FoldedTable {
                     front_known: !self.incomplete,
                     columns: run.to_vec(),
                     better: self.better_order(run, place),
-                    used_by_position: Vec::new(),
                 });
             }
             new_table = false;
@@ -281,19 +282,6 @@ pub struct Addition {
     /// The order that would be better, both when the migration ends and after each later one that adds columns
     /// to the table or changes them.
     pub better: Option<Reorder>,
-    /// The later statements that use the columns of the table by position, each behind the parts that need
-    /// column names.
-    pub used_by_position: Vec<(&'static str, Origin)>,
-}
-
-/// A statement that uses the columns of a table by position.
-#[derive(Debug)]
-struct PositionalUse {
-    table_id: usize,
-    /// How many slots the table had then.
-    slots: usize,
-    part: &'static str,
-    origin: Origin,
 }
 
 /// What a replay leaves behind; see [`Folder::finish`].
@@ -323,8 +311,6 @@ pub struct Folder {
     additions: Vec<Addition>,
     /// Where the additions of the current migration begin.
     first_addition: usize,
-    /// What the current migration uses by position.
-    positional: Vec<PositionalUse>,
     /// The current migration is to be judged.
     new: bool,
     /// So is the current statement; `rowdiet:ignore` turns this off.
@@ -344,7 +330,6 @@ impl Folder {
             temporary: BTreeSet::new(),
             additions: Vec::new(),
             first_addition: 0,
-            positional: Vec::new(),
             new: true,
             judging: true,
             notes: Vec::new(),
@@ -404,32 +389,12 @@ impl Folder {
         }
     }
 
-    /// The parts of a statement use the columns of these tables by position.
-    pub fn used_by_position(&mut self, uses: &[(&'static str, RawName)], origin: &Origin) {
-        for (part, name) in uses {
-            let table = self.tables.get(name.table_key()).filter(|_| !self.is_temporary(name));
-            self.positional.extend(table.map(|table| PositionalUse {
-                table_id: table.id,
-                slots: table.next_slot(),
-                part,
-                origin: origin.clone(),
-            }));
-        }
-    }
-
     /// End the migration, and record what it added.
     pub fn end_migration(&mut self) {
         for table in self.tables.values_mut().filter(|table| table.stage != Stage::Settled) {
             table.settle(&mut self.additions);
         }
         self.additions[self.first_addition..].sort_by_key(|addition| addition.origin.line);
-        for used in std::mem::take(&mut self.positional) {
-            for addition in &mut self.additions {
-                if addition.table_id == used.table_id && addition.columns[0].slot < used.slots {
-                    addition.used_by_position.push((used.part, used.origin.clone()));
-                }
-            }
-        }
     }
 
     /// Record a statement that did not parse. Only one that creates or alters a table matters:
@@ -553,6 +518,7 @@ impl Folder {
             dropped_count: 0,
             id: self.new_id(),
             created: true,
+            next_begins_list: create.columns.iter().any(|column| column.generated),
             stage: Stage::Created,
         };
         if let Some(source) = &create.copy_of {
@@ -577,7 +543,10 @@ impl Folder {
         }
         let mut seen = BTreeSet::new();
         for raw in create.columns {
-            let column = self.resolve_column(raw, origin);
+            let column = FoldedColumn {
+                begins_list: false,
+                ..self.resolve_column(raw, origin)
+            };
             // Postgres rejects the whole statement over a repeated name, so a layout modeled
             // from it describes no applyable table: keep the first occurrence and say so.
             if !seen.insert(column.key.clone()) {
@@ -626,6 +595,7 @@ impl Folder {
         let mut folded = self.resolve_column(column, origin);
         folded.added_by = self.judging.then(|| origin.clone());
         let entry = self.altered_table(&table, origin);
+        folded.begins_list |= std::mem::take(&mut entry.next_begins_list);
         entry.push(folded);
     }
 
@@ -748,6 +718,7 @@ impl Folder {
             dropped_count: 0,
             id,
             created: false,
+            next_begins_list: false,
             stage: Stage::Settled,
         })
     }
@@ -779,7 +750,7 @@ impl Folder {
             type_display: raw.type_ref.display,
             kind,
             not_null: raw.not_null,
-            generated: raw.generated,
+            begins_list: raw.generated,
             added_by: None,
             slot: 0,
         }

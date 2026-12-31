@@ -163,9 +163,19 @@ fn a_generated_column_stays_behind_what_it_uses() {
     assert_eq!(findings(&check(&[create, add])), [""; 0]);
     let more = format!("{add}, ADD a bigint, ADD b boolean");
     assert_eq!(findings(&check(&[create, &more])), ["V2.sql:1 +t: half b a (8)"]);
+    assert_eq!(findings(&check(&[&more])), ["V1.sql:1 +t: b half a (7)"]);
+    let one_line = format!("CREATE TABLE t (id bigint); {more}");
+    assert_eq!(findings(&check(&[&one_line])), ["V1.sql:1 +t: half b a (8)"]);
     // A CREATE TABLE takes the columns in any order.
     let create = "CREATE TABLE t (id uuid, note text, amount bigint, half int GENERATED ALWAYS AS (amount / 2) STORED)";
     assert_eq!(findings(&check(&[create])), ["V1.sql:1 t: id amount half note (4)"]);
+    // But all that its generated column uses has to be there.
+    let create = "CREATE TABLE t (a boolean, b bigint, c int, half int GENERATED ALWAYS AS (b / 2) STORED, d bigint)";
+    let more = format!("{create}; ALTER TABLE t ADD e int; ALTER TABLE t ADD f bigint, ADD g int");
+    assert_eq!(
+        findings(&check(&[&more])),
+        ["V1.sql:1 t: b d a c half (8)", "V1.sql:1 +t: e g f (8)"]
+    );
 }
 
 mod behind {

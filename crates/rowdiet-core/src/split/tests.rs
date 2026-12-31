@@ -377,6 +377,14 @@ mod round_trip_property {
 }
 
 #[test]
+fn a_carriage_return_ends_a_line_comment() {
+    let statements = split("SELECT 1 -- one\r; SELECT 2 -- two\r\n; SELECT 3");
+    let texts: Vec<_> = statements.iter().map(|statement| &statement.text[..8]).collect();
+    assert_eq!(texts, ["SELECT 1", "SELECT 2", "SELECT 3"]);
+    assert_eq!(statements[2].line, 2);
+}
+
+#[test]
 fn words_come_without_comments_and_punctuation() {
     let words = |text| words(text).collect::<Vec<_>>();
     assert_eq!(

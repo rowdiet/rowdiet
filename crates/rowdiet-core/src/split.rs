@@ -57,9 +57,10 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// Stops at the newline (counted by the caller's next bump) or at end of input.
+    /// Stops at the newline (counted by the caller's next bump) or at end of input. For Postgres a line also ends
+    /// at a carriage return.
     fn skip_line(&mut self) {
-        while !self.done() && self.at() != b'\n' {
+        while !self.done() && !matches!(self.at(), b'\n' | b'\r') {
             self.i += 1;
         }
     }
@@ -344,30 +345,52 @@ fn ident_byte(c: u8) -> bool {
     c == b'_' || c.is_ascii_alphanumeric() || c >= 0x80
 }
 
-/// The words of a statement, without the comments, commas and parentheses between them. Quotes and the
-/// braces of a template hold a word together.
+/// The words of a statement, without the comments and the punctuation between them.
 pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
-    let parts = |c: u8| c.is_ascii_whitespace() || matches!(c, b'(' | b')' | b',' | b';');
+    let words = tokens(text).map(|(_, token)| token);
+    words.filter(|token| !matches!(*token, "(" | ")" | "," | ";" | "*"))
+}
+
+/// The words of a text and the punctuation that parts them, each with its line. A name keeps its double quotes, a
+/// template its braces, and a text in quotes is one token.
+pub(crate) fn tokens(text: &str) -> impl Iterator<Item = (u32, &str)> {
     let mut c = Cursor::new(text);
     std::iter::from_fn(move || {
         while !c.done() {
             match c.at() {
                 b'-' if c.starts(b"--") => c.skip_line(),
                 b'/' if c.starts(b"/*") => c.skip_block_comment(),
-                byte if parts(byte) => c.bump(),
+                byte if byte.is_ascii_whitespace() => c.bump(),
                 _ => break,
             }
         }
-        let start = c.i;
-        while !c.done() && !parts(c.at()) && !c.starts(b"--") && !c.starts(b"/*") {
+        let (start, line) = (c.i, c.line);
+        while !c.done() && !c.at().is_ascii_whitespace() && !c.starts(b"--") && !c.starts(b"/*") {
+            let opens_text = c.at() == b'\'' || dollar_tag_end(c.b, c.i).is_some();
+            if opens_text || b"(),;*".contains(&c.at()) {
+                if c.i == start && !c.skip_comment_or_quoted() {
+                    c.bump();
+                }
+                break;
+            }
             match c.at() {
                 b'"' => c.skip_double_quoted(),
                 b'{' => c.skip_braces(),
                 _ => c.bump(),
             }
         }
-        (start < c.i).then(|| &text[start..c.i])
+        (start < c.i).then(|| (line, &text[start..c.i]))
     })
+}
+
+/// The text between the quotes of a token: a string, or the body of a function.
+pub(crate) fn unquoted(token: &str) -> Option<&str> {
+    let open = match token.starts_with('\'') {
+        true => 1,
+        false => dollar_tag_end(token.as_bytes(), 0)?,
+    };
+    let (quote, text) = token.split_at(open);
+    Some(text.strip_suffix(quote).unwrap_or(text))
 }
 
 /// Where each of the `words` in `text` begins. Comments and quotes are left out.

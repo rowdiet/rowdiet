@@ -17,6 +17,7 @@ series  →  split  →  extract  →  fold  →  layout  →  report  →  rend
   is not parsed, because a migration can hold megabytes of rows. `extract.rs` has the `DdlOp`s, and reads
   the words of a statement that does not parse.
 - `fold.rs` replays the operations over a model of the schema, and collects what each new file adds.
+  `positional.rs` finds the SQL that uses these columns by position.
 - `layout.rs` places columns in a row and finds a better order.
 - `report.rs` puts the better orders into words.
 - `render.rs` prints the result, as text or as GitHub workflow commands. The CLI and the wasm module, and
@@ -145,6 +146,10 @@ so be longer on its page. In the measurement above this happened to 1 row in 1,0
   depends on their lengths, and the migration does not contain them.
 - `timetz` (12 bytes, aligned to 8) and `macaddr` (6 bytes, aligned to 4) stay, because they shift the
   alignment of what follows.
+- A generated column that an `ALTER TABLE` adds splits the list: the columns in front of it are ordered without
+  it and those behind it. Postgres adds the columns one by one, and a generated column can only use what is
+  there already. A `CREATE TABLE` takes any order, but it has to contain all that its generated columns use. So if it
+  has one, the columns of a later `ALTER TABLE` are a list of their own.
 
 ### Which order wins
 
@@ -173,13 +178,46 @@ that limits the model is a note in the JSON output.
 `rowdiet:ignore` stands in the statement, above it, or behind its semicolon on the same line, and other
 comments have no effect. An ignored statement still shapes the model.
 
-An `INSERT` or `COPY` without column names fills a table by position, and an `INSERT` with `SELECT * FROM t`
-reads `t` by position. Both mix up the columns when the order changes, often without an error. So the fix names
-each one that a new migration runs after the columns were added, and the part of it that needs the names of the
-columns: the `INSERT`, the `COPY` or the `SELECT *`. An `INSERT INTO t SELECT * FROM u` needs them in both parts,
-because one table can be a copy of the other. The fix does not name a `MERGE`, a `\copy` of psql, a statement in the
-body of a function, or one that reaches the table through a view, a join or a copy, such as
-`INSERT INTO t_archive VALUES (…)`.
+## Uses by position
+
+Some SQL uses the columns of a table by their position. When their order changes, it mixes them up, often without an
+error. So the fix ends with the first three places that do it:
+
+- `INSERT INTO t` and `COPY t` without column names, and an `INSERT` without them in a `MERGE`
+- `SELECT *`, `x.*`, `RETURNING *` and `TABLE t`, for every table in their statement
+- all of these in a function, also for every table with a trigger that runs it. The function can give any name to the
+  rows of that table, as in `NEW.*`, `($1).*` or `SELECT * FROM new_rows`
+- `RETURNS t` and `t%ROWTYPE`
+- `CREATE FOREIGN TABLE t`, because a wrapper such as `file_fdw` reads the columns of its file by position
+
+`positional.rs` finds them by the words of a statement, because rowdiet does not parse most of these statements. It
+also reads what stands in quotes: the body of a function or a `DO` block, and the SQL in a string that `EXECUTE` runs.
+
+- A use counts at any time, even if it seems to run before the columns exist. The names of the files do not always
+  tell what runs first: Spring Boot runs `schema.sql` and then `data.sql`. A function runs at any later time.
+- It counts in any schema, because a migration tool can set the schema.
+- A use of a partition, a child or a `LIKE` copy counts for its source as well, because it has the same columns. So
+  does a use of a temporary copy, and one under another name that the table has had.
+- A use of a partitioned table counts for its partitions. Its row triggers run for them too, and get each row in the
+  order of the partition.
+
+The list can name a place that does no harm, because a missing place is worse than one too many. Examples are
+`EXISTS (SELECT * FROM t)`, and for a partition an `INSERT` into its partitioned table. rowdiet does not see all
+uses. For example, it misses these:
+
+- names behind an alias, as in `FROM t AS x (first, second)`
+- a row as a whole, as in `t::text` and `ROW (1, 2)::t`, and columns and variables of that type
+- SQL that the code puts together when it runs, as in `format('INSERT INTO %I …', name)` and
+  `'INSERT INTO t ' || 'VALUES (…)'`, also if the string goes on in the next line without the `||`
+- uses of the partitions, copies and triggers that such SQL makes, as in
+  `format('CREATE TABLE t_%s PARTITION OF t …', year)`
+- SQL in the rows of an `INSERT`, such as the commands in a table of jobs, and the second command of a rule
+- a trigger function that gets another name, and SQL in a function of another language, such as plpython
+- column numbers, as in `attnum = 2`, and `ALTER TABLE t OF type`, which fails when the order differs
+- files and parts of files that only undo a migration, and a `\copy` of psql
+- `TABLE t` as a statement of its own or in a loop, and rare spellings such as `COPY BINARY t`, `public . t` and
+  `E'INSERT INTO t\nVALUES (…)'`
+- the code of the application, and all other code outside the files
 
 ## Folding
 

@@ -131,9 +131,11 @@ space is part of the number. Rows with long texts or many NULLs usually save les
 
 **The fix** moves few columns and makes no row larger, whatever its values are. This holds for the table as
 your files leave it, with [one exception][exception] for rows of about 2 kB and more. Columns of variable
-length keep their order among themselves, because the best one depends on the data. If a migration uses the
-columns by position, as `INSERT INTO t VALUES` and `INSERT INTO other SELECT * FROM t` do, the fix points to
-that statement. Below 3 bytes per row rowdiet stays quiet.
+length keep their order among themselves, because the best one depends on the data. Below 3 bytes per row
+rowdiet stays quiet.
+
+Some SQL uses columns by position, for example `INSERT INTO t VALUES (…)`, or a function with `SELECT *`. If your
+files have such SQL for these columns, the fix [names the places][positions], so that you can check them.
 
 The [design notes][design] have the proof and the measurements.
 
@@ -217,6 +219,7 @@ MIT OR Apache-2.0.
 
 [design]: https://github.com/rowdiet/rowdiet/blob/main/docs/design.md
 [exception]: https://github.com/rowdiet/rowdiet/blob/main/docs/design.md#the-exception
+[positions]: https://github.com/rowdiet/rowdiet/blob/main/docs/design.md#uses-by-position
 [comparison]: https://github.com/rowdiet/rowdiet/blob/main/docs/comparison.md
 [pgstorage]: https://www.postgresql.org/docs/current/storage-page-layout.html
 [colpos]: https://wiki.postgresql.org/wiki/Alter_column_position

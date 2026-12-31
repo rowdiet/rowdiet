@@ -53,7 +53,7 @@ fn a_fix_names_what_it_breaks() {
         let add = "ALTER TABLE t ADD a boolean, ADD b bigint, ADD c boolean, ADD d bigint";
         let sources = [
             SqlSource::new("V1.sql", "CREATE TABLE t (id bigint); CREATE TABLE u (id bigint);"),
-            SqlSource::new("V2.sql", format!("INSERT INTO t VALUES (1);\n{add};\n{then}")),
+            SqlSource::new("V2.sql", format!("INSERT INTO t (id) VALUES (1);\n{add};\n{then}")),
             SqlSource::new(
                 "V3.sql",
                 "INSERT INTO u SELECT 1;\nINSERT INTO t SELECT * FROM u;\nINSERT INTO u (id) SELECT * FROM t;",
@@ -64,17 +64,134 @@ fn a_fix_names_what_it_breaks() {
             .clone()
     };
     let insert = "INSERT INTO t VALUES (1, true, 2, true, 4);\n";
-    let moves = "move c above b; then name the columns in their old order in";
-    let later = "the INSERT and the SELECT * at V3.sql:2, the SELECT * at V3.sql:3";
+    let moves = "move c above b; then check what uses the columns by position:";
+    let later = "the INSERT at V3.sql:2, the SELECT * at V3.sql:3";
     assert_eq!(fix(""), format!("{moves} {later}"));
     assert_eq!(fix(insert), format!("{moves} the INSERT at line 3, {later}"));
-    let block = format!("DO $$\nBEGIN\n{insert}END $$;");
-    assert_eq!(fix(&block), format!("{moves} the INSERT at line 5, {later}"));
+    let body = format!("$$\nBEGIN\n{insert}END $$");
+    for block in [
+        "DO",
+        "CREATE FUNCTION f() RETURNS trigger AS",
+        "CREATE PROCEDURE p() AS",
+    ] {
+        let block = format!("{block} {body} LANGUAGE plpgsql;");
+        assert_eq!(fix(&block), format!("{moves} the INSERT at line 5, {later}"));
+    }
     let copies = "COPY t FROM stdin;\n\\.\n".repeat(4);
     assert_eq!(
         fix(&copies),
-        format!("{moves} the COPY at line 3, the COPY at line 5, the COPY at line 7, 3 more")
+        format!("{moves} the COPY at line 3, the COPY at line 5, the COPY at line 7, and more")
     );
+}
+
+/// What the report says about each finding in `V1.sql`, `V2.sql` and so on, behind the moves.
+fn uses(migrations: &[&str]) -> Vec<String> {
+    let sql = |sql: &&str| sql.replace("COLUMNS", "a boolean, b bigint, c boolean, d bigint");
+    let files = migrations.iter().map(sql).zip(1..);
+    let sources: Vec<SqlSource> = files
+        .map(|(sql, version)| SqlSource::new(format!("V{version}.sql"), sql))
+        .collect();
+    let findings = analyze_sources(&sources, &Config::default()).unwrap().findings;
+    let behind = |fix: String| {
+        fix.split_once("by position: ")
+            .map_or(String::new(), |(_, uses)| uses.to_string())
+    };
+    findings.into_iter().map(|finding| behind(finding.fix)).collect()
+}
+
+#[test]
+fn a_use_by_position_counts_in_any_schema() {
+    for (table, used, is_meant) in [
+        ("t", "s.t", true),
+        ("s.t", "T", true),
+        ("s.t", "r.t", true),
+        ("s.\"T\"", "r.\"T\"", true),
+        ("s.\"T\"", "T", false),
+        ("t", "old_t", false),
+        ("old_t", "t", false),
+        ("t", "t.u", false),
+    ] {
+        let [table, insert] = [
+            format!("CREATE TABLE {table} (COLUMNS);"),
+            format!("INSERT INTO {used} VALUES (1);"),
+        ];
+        let expected = if is_meant { "the INSERT at V2.sql:1" } else { "" };
+        assert_eq!(uses(&[&table, &insert]), [expected], "{table} {insert}");
+    }
+}
+
+#[test]
+fn a_use_by_position_counts_at_any_time() {
+    let table = "CREATE TABLE t (COLUMNS);";
+    let insert = "INSERT INTO t VALUES (1);";
+    let place = |file: u32| format!("the INSERT at V{file}.sql:1");
+    assert_eq!(uses(&[table, insert]), [place(2)]);
+    // The names of files do not always tell which one runs first, and a function can be older than its table.
+    assert_eq!(uses(&[insert, table]), [place(1)]);
+    let add = "ALTER TABLE t ADD a int, ADD b bigint, ADD c int, ADD d bigint;";
+    assert_eq!(uses(&["CREATE TABLE t (id bigint);", insert, add]), [place(2)]);
+    // All names of a table count, and the places stand in the order of the files.
+    let rename = "ALTER TABLE t RENAME TO u; ALTER TABLE u RENAME TO v;";
+    for name in ["t", "u", "v"] {
+        let insert = insert.replace("INTO t", &format!("INTO {name}"));
+        assert_eq!(uses(&[table, &insert, rename]), [place(2)]);
+        assert_eq!(
+            uses(&[&insert, rename, "CREATE TABLE v (COLUMNS);", &insert]),
+            [[place(1), place(4)].join(", ")]
+        );
+    }
+}
+
+#[test]
+fn a_trigger_reads_the_row_of_its_table_by_position() {
+    let function = "CREATE FUNCTION app.log() RETURNS trigger AS $$ BEGIN\nINSERT INTO logs SELECT 'U', OLD.*;\nINSERT INTO logs VALUES ('I', NEW.*);\nEND $$ LANGUAGE plpgsql;";
+    let tables = "CREATE TABLE t (COLUMNS); CREATE TABLE u (COLUMNS); CREATE TABLE v (COLUMNS);";
+    let triggers = "CREATE TRIGGER log AFTER INSERT ON t EXECUTE FUNCTION log();
+CREATE TRIGGER first AFTER INSERT ON t EXECUTE FUNCTION first();
+CREATE TRIGGER other AFTER INSERT ON u EXECUTE FUNCTION other();";
+    let log = "the OLD.* at V1.sql:2, the NEW.* at V1.sql:3";
+    assert_eq!(uses(&[function, tables, triggers]), [log, "", ""]);
+    let partitions = "CREATE TABLE top (a int) PARTITION BY LIST (a);
+CREATE TABLE middle PARTITION OF top DEFAULT PARTITION BY LIST (a);
+ALTER TABLE middle ATTACH PARTITION v DEFAULT;
+CREATE TRIGGER log AFTER INSERT ON top FOR EACH ROW EXECUTE FUNCTION log();";
+    assert_eq!(uses(&[function, tables, partitions]), ["", "", log]);
+    let function = "CREATE FUNCTION log() RETURNS trigger AS $$ BEGIN\nINSERT INTO logs SELECT n.* FROM added n;\nEND $$ LANGUAGE plpgsql;";
+    let trigger = "CREATE TRIGGER log AFTER INSERT ON u REFERENCING NEW TABLE AS added EXECUTE FUNCTION log();";
+    assert_eq!(uses(&[function, tables, trigger]), ["", "the SELECT * at V1.sql:2", ""]);
+}
+
+#[test]
+fn a_use_of_a_copy_counts_for_its_source() {
+    for (copy, is_copy) in [
+        ("CREATE TABLE copy PARTITION OF t DEFAULT;", true),
+        ("CREATE TABLE copy (more int) INHERITS (t);", true),
+        ("CREATE TABLE copy (LIKE t INCLUDING ALL);", true),
+        ("CREATE TABLE copy (id int, LIKE t);", true),
+        ("CREATE TEMP TABLE copy (LIKE t);", true),
+        (
+            "CREATE FUNCTION f() RETURNS void AS $$ CREATE TABLE copy (LIKE t) $$ LANGUAGE sql;",
+            true,
+        ),
+        ("CREATE TABLE u (LIKE t); CREATE TABLE copy (LIKE u);", true),
+        ("CREATE TABLE copy (id int); CREATE TABLE u (LIKE t);", false),
+    ] {
+        let migrations = ["CREATE TABLE t (COLUMNS);", copy, "INSERT INTO copy VALUES (1);"];
+        let expected = if is_copy { "the INSERT at V3.sql:1" } else { "" };
+        assert_eq!(uses(&migrations), [expected], "{copy}");
+    }
+    // The other way round it does not, because a copy can have more columns or other ones.
+    let add = "ALTER TABLE copy ADD a int, ADD b bigint, ADD c int, ADD d bigint;";
+    let child = "CREATE TABLE t (id int); CREATE TABLE copy () INHERITS (t);";
+    assert_eq!(uses(&[child, add, "INSERT INTO t VALUES (1);"]), [""]);
+}
+
+#[test]
+fn a_block_uses_the_tables_that_it_creates() {
+    let block = "DO $$ BEGIN\nCREATE TABLE t (COLUMNS);\nINSERT INTO t VALUES (true);\nEND $$;";
+    assert_eq!(uses(&[block]), ["the INSERT at line 3"]);
+    let block = "CREATE TABLE t (COLUMNS);\nDO 'BEGIN\nINSERT INTO t VALUES (true);\nEND';";
+    assert_eq!(uses(&[block]), ["the INSERT at line 3"]);
 }
 
 #[test]
