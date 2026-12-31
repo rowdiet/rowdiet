@@ -109,8 +109,6 @@ pub struct FoldedColumn {
     pub type_display: String,
     /// Resolved storage class for the layout walk.
     pub kind: ColumnKind,
-    /// False when the type resolved by fallback ([`NoteKind::UnknownType`]).
-    pub known_type: bool,
     /// Declared or implied NOT NULL (explicit, PRIMARY KEY, identity, serial).
     pub not_null: bool,
     /// Computed from other columns.
@@ -735,8 +733,7 @@ impl Folder {
         let entry = self.altered_table(&table, origin);
         match entry.columns.iter_mut().find(|c| c.key == column) {
             Some(col) => {
-                col.kind = kind.unwrap_or(UNKNOWN);
-                col.known_type = kind.is_some();
+                col.kind = kind;
                 col.type_display = type_ref.display;
                 entry.change();
             }
@@ -823,8 +820,7 @@ impl Folder {
             display: raw.display,
             key: raw.key,
             type_display: raw.type_ref.display,
-            kind: kind.unwrap_or(UNKNOWN),
-            known_type: kind.is_some(),
+            kind,
             not_null: raw.not_null,
             generated: raw.generated,
             added_by: None,
@@ -832,21 +828,22 @@ impl Folder {
         }
     }
 
-    fn resolve_type(&mut self, type_ref: &TypeRef, origin: &Origin) -> Option<ColumnKind> {
-        let kind = self.catalog.resolve(type_ref);
-        if kind.is_some() || !self.judging {
+    fn resolve_type(&mut self, type_ref: &TypeRef, origin: &Origin) -> ColumnKind {
+        if let Some(kind) = self.catalog.resolve(type_ref) {
             return kind;
         }
-        self.warned.insert(origin.source.clone());
-        if self.unknown_types_noted.insert(type_ref.key.clone()) {
-            let detail = format!(
-                "type {} is unknown and counts as text (describe it with --assume-type, with assumeTypes in \
-                 Gradle and Maven, or with Config::assume)",
-                type_ref.display
-            );
-            self.note(origin, NoteKind::UnknownType, detail);
+        if self.judging {
+            self.warned.insert(origin.source.clone());
+            if self.unknown_types_noted.insert(type_ref.key.clone()) {
+                let detail = format!(
+                    "type {} is unknown and counts as text (describe it with --assume-type, with assumeTypes in \
+                     Gradle and Maven, or with Config::assume)",
+                    type_ref.display
+                );
+                self.note(origin, NoteKind::UnknownType, detail);
+            }
         }
-        None
+        UNKNOWN
     }
 
     fn note(&mut self, origin: &Origin, kind: NoteKind, detail: String) {

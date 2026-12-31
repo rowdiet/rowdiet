@@ -824,12 +824,6 @@ fn a_domain_is_as_unknown_as_its_type() {
 }
 
 #[test]
-fn a_new_type_makes_the_column_known() {
-    let analysis = check(&["CREATE TABLE t (a money2);", "ALTER TABLE t ALTER a TYPE int;"]);
-    assert_eq!(analysis.tables[0].assumed_types, [""; 0]);
-}
-
-#[test]
 fn a_quoted_keyword_is_a_name() {
     let analysis = check(&["CREATE TABLE t (a boolean, \"like\" bigint, c boolean, d bigint)"]);
     assert_eq!(findings(&analysis), ["V1.sql:1 t: a c like d (8)"]);

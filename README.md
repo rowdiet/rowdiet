@@ -193,8 +193,8 @@ Like the command, `rowdiet-core` needs a C compiler and libclang. For WebAssembl
   because they describe a typical row. `padding` includes the space at the end of the row, and
   `avoidable_bytes_per_row` is 0 below 3 bytes. `type_display` has the names that the grammar of PostgreSQL
   gives, such as `int8`. The `name` of a table leaves out the schema `public`. `altered_in`, `any_nullable`,
-  `fail_over`, `known_type`, `layout_signature`, `offset` and `proven_short` are gone, and so are the notes
-  `alter_skipped_table`, `empty_scan` and `unused_ignore_marker`.
+  `assumed_types`, `fail_over`, `known_type`, `layout_signature`, `offset` and `proven_short` are gone, and so
+  are the notes `alter_skipped_table`, `empty_scan` and `unused_ignore_marker`.
 - **WebAssembly module.** The output has the finished report in `text` and `github`, and `parser` is gone. An
   unknown key in the input is an error.
 - **Library.** `analysis.findings` replaces `worst_avoidable()` and `gated_tables()`. `analyze_sources`

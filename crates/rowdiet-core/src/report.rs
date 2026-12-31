@@ -181,9 +181,6 @@ pub struct TableReport {
     /// What the suggested order saves in a typical row, bytes. 0 when nothing is worth an edit, or
     /// when the table is incomplete.
     pub avoidable_bytes_per_row: f64,
-    /// Type spellings that resolved by assumption, sorted and deduplicated — the table's
-    /// numbers are only as good as those assumptions.
-    pub assumed_types: Vec<String>,
     /// Columns dropped across the migration series. When nonzero, every NEW row still carries
     /// a null bitmap sized by the original attribute count (Postgres keeps dropped attribute
     /// slots), and the footprint includes that header cost.
@@ -265,14 +262,6 @@ fn build(table: FoldedTable) -> TableReport {
             pad_before: per_row(padding),
         })
         .collect();
-    let mut assumed_types: Vec<String> = table
-        .columns
-        .iter()
-        .filter(|c| !c.known_type)
-        .map(|c| c.type_display.clone())
-        .collect();
-    assumed_types.sort();
-    assumed_types.dedup();
     TableReport {
         suggested_order: order.iter().map(|&i| table.columns[i].display.clone()).collect(),
         name: table.key,
@@ -286,7 +275,6 @@ fn build(table: FoldedTable) -> TableReport {
         current: stats(walk.padding),
         suggested: stats(walk.padding - saved),
         avoidable_bytes_per_row: per_row(saved),
-        assumed_types,
         dropped_columns: table.dropped_count,
     }
 }

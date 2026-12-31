@@ -55,7 +55,6 @@ fn do_block_enum_guard_resolves_types() {
     let analysis = analyze("V1__m.sql", sql);
     let t = &analysis.tables[0];
     assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
-    assert!(t.assumed_types.is_empty());
     assert_eq!(t.tier, Tier::Exact);
     assert_eq!(t.natts, 2);
 }
@@ -80,7 +79,6 @@ fn renamed_type_resolves_under_new_name() {
     let analysis = analyze("V1__r.sql", sql);
     let t = &analysis.tables[0];
     assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
-    assert!(t.assumed_types.is_empty());
     assert_eq!(t.tier, Tier::Exact);
 }
 
@@ -115,15 +113,12 @@ fn ignore_marker_flags_table() {
 fn unknown_type_assumed_and_teachable() {
     let sql = "CREATE TABLE t (v wat_type(768), id bigint NOT NULL);";
     let analysis = analyze("V1__v.sql", sql);
-    let t = &analysis.tables[0];
-    assert_eq!(t.assumed_types, vec!["wat_type(768)"]);
     assert!(analysis.notes.iter().any(|n| n.kind == NoteKind::UnknownType));
     let config = Config {
         assume: [parse_assume_spec("wat_type=varlena:d").unwrap()].into(),
         after: None,
     };
     let taught = analyze_sources(&[src("V1__v.sql", sql)], &config).unwrap();
-    assert!(taught.tables[0].assumed_types.is_empty());
     assert!(taught.notes.is_empty());
 }
 
@@ -132,7 +127,6 @@ fn pgvector_columns_resolve_verified() {
     let sql = "CREATE TABLE emb (id bigint NOT NULL, v vector(768) NOT NULL);";
     let analysis = analyze("V1__emb.sql", sql);
     let t = &analysis.tables[0];
-    assert!(t.assumed_types.is_empty());
     assert!(analysis.notes.is_empty());
     assert_eq!(t.tier, Tier::Estimate);
     assert_eq!(t.avoidable_bytes_per_row, 0.0);
@@ -228,7 +222,6 @@ mod pgq_partition_options {
         let parent = analysis.tables.iter().find(|t| t.name == "p").unwrap();
         assert_eq!(child.natts, parent.natts, "{child:#?}");
         assert_eq!(child.tier, parent.tier);
-        assert!(child.assumed_types.is_empty());
         assert_eq!(child.avoidable_bytes_per_row, parent.avoidable_bytes_per_row);
     }
 }
