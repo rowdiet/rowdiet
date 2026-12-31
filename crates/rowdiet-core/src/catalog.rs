@@ -25,8 +25,7 @@ pub struct TypeRef {
     pub key: String,
     /// The full spelling as written, for reports.
     pub display: String,
-    /// Declared character count of `varchar(n)`/`char(n)`; None when unlimited or not a
-    /// character type.
+    /// The first number in parentheses, which is the length of a `char(n)`.
     pub char_len: Option<u64>,
     /// `[]` depth as written (0 = scalar); any nonzero value resolves as one array varlena —
     /// Postgres arrays share a single representation regardless of declared dimensionality.

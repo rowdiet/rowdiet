@@ -35,60 +35,31 @@ pub struct RawColumn {
     pub generated: bool,
 }
 
-/// One layout-relevant DDL effect. A multi-command `ALTER TABLE` becomes several ops.
+/// One effect of a statement on one table or type.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DdlOp {
-    /// `CREATE TABLE`, all forms — plain, `AS SELECT`, `PARTITION OF`, temporary.
-    CreateTable {
-        name: RawName,
-        /// Column definitions in declared (= physical) order.
-        columns: Vec<RawColumn>,
-        /// Column keys named by a table-level `PRIMARY KEY` constraint — folded as NOT NULL.
-        pk_columns: Vec<String>,
-        /// `IF NOT EXISTS`: a known table stays as it is.
-        if_not_exists: bool,
-        /// `CREATE TABLE AS SELECT`, whose columns are unknown.
-        is_ctas: bool,
-        /// INHERITS / typed table — declared columns are not the whole story. LIKE is carried
-        /// separately in `like_source`, since a same-run source can be expanded.
-        incomplete_columns: bool,
-        /// CREATE TEMPORARY TABLE — session-lived, excluded from analysis.
-        temporary: bool,
-        /// `PARTITION OF parent`: the child's physical layout is the parent's, verbatim.
-        partition_of: Option<RawName>,
-        /// `(LIKE source)`: plain LIKE copies the source's columns verbatim, so when the source
-        /// is a known table and no columns were declared alongside it, the fold expands to its
-        /// layout instead of leaving the copy incomplete.
-        like_source: Option<RawName>,
-    },
-    /// `ALTER TABLE .. ADD COLUMN` — appends to the physical order, as Postgres does.
+    CreateTable(CreateTable),
     AddColumn {
         table: RawName,
         column: RawColumn,
         /// `IF NOT EXISTS`: an existing column stays as it is, without a note.
         if_not_exists: bool,
     },
-    /// `ALTER TABLE .. DROP COLUMN` — the fold removes the columns but keeps counting the
-    /// dropped attribute slots (null-bitmap cost).
-    DropColumns {
+    DropColumn {
         table: RawName,
-        columns: Vec<String>,
+        column: String,
         /// `IF EXISTS`: a missing column gets no note.
         if_exists: bool,
     },
-    /// `ALTER TABLE .. RENAME COLUMN` — layout-inert; tracked so reports name columns as the
-    /// DDL now does.
     RenameColumn {
         table: RawName,
         old: String,
-        /// New name (becomes both key and display).
         new: String,
     },
-    /// `ALTER TABLE .. RENAME TO` — moves the model entry; a rename onto an existing table is
-    /// noted as a redefinition.
-    RenameTable { table: RawName, new: RawName },
-    /// `ALTER TABLE .. ALTER COLUMN .. TYPE` — re-resolves the column's storage class in place
-    /// (position unchanged, as in Postgres).
+    RenameTable {
+        table: RawName,
+        new: RawName,
+    },
     SetColumnType {
         table: RawName,
         column: String,
@@ -100,30 +71,56 @@ pub enum DdlOp {
         column: String,
         value: bool,
     },
-    /// `DROP TABLE` — removes tables from the model.
-    DropTables {
-        names: Vec<RawName>,
+    DropTable {
+        name: RawName,
         /// `IF EXISTS`: a missing table gets no note.
         if_exists: bool,
     },
-    /// `CREATE TYPE .. AS ENUM` — a fixed 4-byte, int-aligned type.
-    CreateEnum { name: RawName },
-    /// `CREATE TYPE .. AS (..)` — columns of a composite type are varlena, double-aligned.
-    CreateComposite { name: RawName },
-    /// `CREATE TYPE .. AS RANGE` — varlena; alignment follows the subtype.
+    CreateEnum {
+        name: String,
+    },
+    CreateComposite {
+        name: String,
+    },
     CreateRange {
-        name: RawName,
+        name: String,
         /// The `SUBTYPE =` option; without it the range counts as an unknown type.
         subtype: Option<TypeRef>,
     },
-    /// `CREATE DOMAIN .. AS base` — storage inherited from the base type verbatim.
-    CreateDomain { name: RawName, base: TypeRef },
-    /// `DROP TYPE` / `DROP DOMAIN` — forgets session type definitions.
-    DropTypes { names: Vec<RawName> },
-    /// `ALTER TYPE .. RENAME TO` — moves a session type definition.
-    RenameType { name: RawName, new: RawName },
-    /// Parsed fine, without a consequence for the layout (indexes, views, functions, …).
-    Irrelevant,
+    CreateDomain {
+        name: String,
+        base: TypeRef,
+    },
+    /// `DROP TYPE` / `DROP DOMAIN`
+    DropType {
+        name: String,
+    },
+    RenameType {
+        name: String,
+        new: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTable {
+    pub name: RawName,
+    /// In physical order.
+    pub columns: Vec<RawColumn>,
+    /// `IF NOT EXISTS`: a known table stays as it is.
+    pub if_not_exists: bool,
+    /// `CREATE TABLE AS SELECT`, whose columns are unknown.
+    pub is_ctas: bool,
+    /// INHERITS / typed table — declared columns are not the whole story. LIKE is carried
+    /// separately in `like_source`, since a same-run source can be expanded.
+    pub incomplete_columns: bool,
+    /// CREATE TEMPORARY TABLE — session-lived, excluded from analysis.
+    pub temporary: bool,
+    /// `PARTITION OF parent`: the child's physical layout is the parent's, verbatim.
+    pub partition_of: Option<RawName>,
+    /// `(LIKE source)`: plain LIKE copies the source's columns verbatim, so when the source
+    /// is a known table and no columns were declared alongside it, the fold expands to its
+    /// layout instead of leaving the copy incomplete.
+    pub like_source: Option<RawName>,
 }
 
 impl DdlOp {
@@ -131,7 +128,7 @@ impl DdlOp {
     pub(crate) fn altered_table(&self) -> Option<&RawName> {
         match self {
             Self::RenameTable { table, .. } => Some(table),
-            Self::CreateTable { .. } => None,
+            Self::CreateTable(_) => None,
             _ => self.changed_table(),
         }
     }
@@ -140,26 +137,20 @@ impl DdlOp {
     /// dropped tables.
     pub(crate) fn changed_table(&self) -> Option<&RawName> {
         match self {
-            Self::CreateTable {
-                name: table,
-                temporary: false,
-                ..
-            }
-            | Self::AddColumn { table, .. }
-            | Self::DropColumns { table, .. }
+            Self::CreateTable(table) => (!table.temporary).then_some(&table.name),
+            Self::AddColumn { table, .. }
+            | Self::DropColumn { table, .. }
             | Self::RenameColumn { table, .. }
             | Self::RenameTable { new: table, .. }
             | Self::SetColumnType { table, .. }
             | Self::SetNotNull { table, .. } => Some(table),
-            Self::CreateTable { temporary: true, .. }
-            | Self::DropTables { .. }
+            Self::DropTable { .. }
             | Self::CreateEnum { .. }
             | Self::CreateComposite { .. }
             | Self::CreateRange { .. }
             | Self::CreateDomain { .. }
-            | Self::DropTypes { .. }
-            | Self::RenameType { .. }
-            | Self::Irrelevant => None,
+            | Self::DropType { .. }
+            | Self::RenameType { .. } => None,
         }
     }
 }

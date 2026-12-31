@@ -6,11 +6,15 @@ fn one(sql: &str) -> DdlOp {
     ops.into_iter().next().unwrap()
 }
 
-fn create_columns(sql: &str) -> Vec<RawColumn> {
+fn create(sql: &str) -> CreateTable {
     match one(sql) {
-        DdlOp::CreateTable { columns, .. } => columns,
+        DdlOp::CreateTable(table) => table,
         other => panic!("expected CreateTable, got {other:?}"),
     }
+}
+
+fn create_columns(sql: &str) -> Vec<RawColumn> {
+    create(sql).columns
 }
 
 fn col_type(coldef: &str) -> TypeRef {
@@ -108,22 +112,18 @@ fn not_null_detection() {
 
 #[test]
 fn table_level_primary_key() {
-    match one("CREATE TABLE t3 (a int, b int, PRIMARY KEY (a, b))") {
-        DdlOp::CreateTable { pk_columns, .. } => assert_eq!(pk_columns, vec!["a", "b"]),
-        other => panic!("{other:?}"),
-    }
+    let columns = create_columns("CREATE TABLE t3 (a int, b int, c int, PRIMARY KEY (a, b))");
+    let nn: Vec<bool> = columns.iter().map(|c| c.not_null).collect();
+    assert_eq!(nn, vec![true, true, false]);
 }
 
 #[test]
 fn identifier_folding() {
-    match one("CREATE TABLE \"my schema\".\"My Table\" (\"select\" int, UnQuoted int)") {
-        DdlOp::CreateTable { name, columns, .. } => {
-            assert_eq!(name.key, "my schema.My Table");
-            assert_eq!(columns[0].key, "select");
-            assert_eq!(columns[1].key, "unquoted");
-        }
-        other => panic!("{other:?}"),
-    }
+    let CreateTable { name, columns, .. } =
+        create("CREATE TABLE \"my schema\".\"My Table\" (\"select\" int, UnQuoted int)");
+    assert_eq!(name.key, "my schema.My Table");
+    assert_eq!(columns[0].key, "select");
+    assert_eq!(columns[1].key, "unquoted");
 }
 
 #[test]
@@ -141,8 +141,8 @@ fn alter_forms() {
     let drops = extract("ALTER TABLE t DROP COLUMN a, DROP COLUMN b").unwrap();
     let dropped: Vec<String> = drops
         .into_iter()
-        .flat_map(|op| match op {
-            DdlOp::DropColumns { columns, .. } => columns,
+        .map(|op| match op {
+            DdlOp::DropColumn { column, .. } => column,
             other => panic!("{other:?}"),
         })
         .collect();
@@ -177,30 +177,30 @@ fn alter_forms() {
 #[test]
 fn create_type_forms() {
     match one("CREATE TYPE status AS ENUM ('a', 'b')") {
-        DdlOp::CreateEnum { name } => assert_eq!(name.key, "status"),
+        DdlOp::CreateEnum { name } => assert_eq!(name, "status"),
         other => panic!("{other:?}"),
     }
     match one("CREATE TYPE pair AS (x int, y int)") {
-        DdlOp::CreateComposite { name } => assert_eq!(name.key, "pair"),
+        DdlOp::CreateComposite { name } => assert_eq!(name, "pair"),
         other => panic!("{other:?}"),
     }
     match one("CREATE TYPE bigrange AS RANGE (SUBTYPE = int8)") {
         DdlOp::CreateRange { name, subtype } => {
-            assert_eq!(name.key, "bigrange");
+            assert_eq!(name, "bigrange");
             assert_eq!(subtype.unwrap().key, "int8");
         }
         other => panic!("{other:?}"),
     }
     match one("CREATE DOMAIN us_postal_code AS varchar(10)") {
         DdlOp::CreateDomain { name, base } => {
-            assert_eq!(name.key, "us_postal_code");
+            assert_eq!(name, "us_postal_code");
             assert_eq!((base.key.as_str(), base.char_len), ("varchar", Some(10)));
         }
         other => panic!("{other:?}"),
     }
     for kind in ["TYPE", "DOMAIN"] {
         match one(&format!("ALTER {kind} old RENAME TO new")) {
-            DdlOp::RenameType { name, new } => assert_eq!((name.key.as_str(), new.key.as_str()), ("old", "new")),
+            DdlOp::RenameType { name, new } => assert_eq!((name.as_str(), new.as_str()), ("old", "new")),
             other => panic!("{other:?}"),
         }
     }
@@ -213,11 +213,7 @@ fn a_schema_can_come_with_its_tables() {
         .unwrap()
         .into_iter()
         .map(|op| match op {
-            DdlOp::CreateTable {
-                name,
-                incomplete_columns,
-                ..
-            } => (name.key, incomplete_columns),
+            DdlOp::CreateTable(table) => (table.name.key, table.incomplete_columns),
             other => panic!("{other:?}"),
         })
         .collect();
@@ -226,75 +222,43 @@ fn a_schema_can_come_with_its_tables() {
 
 #[test]
 fn drops() {
-    match one("DROP TABLE IF EXISTS a, s.b CASCADE") {
-        DdlOp::DropTables { names, if_exists } => {
-            assert!(if_exists);
-            assert_eq!(
-                names.iter().map(|n| n.key.as_str()).collect::<Vec<_>>(),
-                vec!["a", "s.b"]
-            );
-        }
-        other => panic!("{other:?}"),
-    }
-    match one("DROP TYPE status") {
-        DdlOp::DropTypes { names } => assert_eq!(names[0].key, "status"),
-        other => panic!("{other:?}"),
-    }
+    let table = |key: &str| DdlOp::DropTable {
+        name: RawName {
+            display: key.to_string(),
+            key: key.to_string(),
+        },
+        if_exists: true,
+    };
+    let dropped = extract("DROP TABLE IF EXISTS a, s.b CASCADE").unwrap();
+    assert_eq!(dropped, [table("a"), table("s.b")]);
+    let types = extract("DROP TYPE status, app.mood").unwrap();
+    let dropped = |name: &str| DdlOp::DropType { name: name.to_string() };
+    assert_eq!(types, [dropped("status"), dropped("mood")]);
 }
 
 #[test]
 fn statements_with_less_common_parts() {
-    assert_eq!(extract("DO $$ BEGIN NULL; END $$").unwrap(), vec![DdlOp::Irrelevant]);
-    match one("CREATE UNLOGGED TABLE ul (a int)") {
-        DdlOp::CreateTable { name, columns, .. } => {
-            assert_eq!(name.key, "ul");
-            assert_eq!(columns.len(), 1);
-        }
-        other => panic!("{other:?}"),
-    }
-    match one("CREATE TABLE t2 (LIKE t1 INCLUDING ALL)") {
-        DdlOp::CreateTable {
-            like_source, columns, ..
-        } => {
-            // The source name is captured (so the fold can expand it); INCLUDING options are
-            // layout-inert and dropped.
-            assert_eq!(like_source.unwrap().key, "t1");
-            assert!(columns.is_empty());
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(extract("DO $$ BEGIN NULL; END $$").unwrap(), []);
+    let unlogged = create("CREATE UNLOGGED TABLE ul (a int)");
+    assert_eq!((unlogged.name.key.as_str(), unlogged.columns.len()), ("ul", 1));
+    // The source name is captured (so the fold can expand it); INCLUDING options are
+    // layout-inert and dropped.
+    let copy = create("CREATE TABLE t2 (LIKE t1 INCLUDING ALL)");
+    assert_eq!(copy.like_source.unwrap().key, "t1");
+    assert!(copy.columns.is_empty());
 }
 
 #[test]
 fn ctas_and_partition_children() {
-    match one("CREATE TABLE snap AS SELECT 1 AS one") {
-        DdlOp::CreateTable { is_ctas, .. } => assert!(is_ctas),
-        other => panic!("{other:?}"),
-    }
-    match one("CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')") {
-        DdlOp::CreateTable {
-            incomplete_columns,
-            temporary: false,
-            partition_of,
-            ..
-        } => {
-            assert!(!incomplete_columns);
-            assert_eq!(partition_of.unwrap().key, "events");
-        }
-        other => panic!("{other:?}"),
-    }
-    match one("CREATE TABLE kid () INHERITS (folks)") {
-        DdlOp::CreateTable {
-            incomplete_columns,
-            temporary: false,
-            partition_of,
-            ..
-        } => {
-            assert!(incomplete_columns);
-            assert!(partition_of.is_none());
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(create("CREATE TABLE snap AS SELECT 1 AS one").is_ctas);
+    assert_eq!(extract("CREATE MATERIALIZED VIEW snap AS SELECT 1 AS one").unwrap(), []);
+    let partition =
+        create("CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')");
+    assert!(!partition.incomplete_columns && !partition.temporary);
+    assert_eq!(partition.partition_of.unwrap().key, "events");
+    let child = create("CREATE TABLE kid () INHERITS (folks)");
+    assert!(child.incomplete_columns && !child.temporary);
+    assert!(child.partition_of.is_none());
 }
 
 #[test]

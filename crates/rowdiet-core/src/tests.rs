@@ -148,7 +148,7 @@ fn serial_primary_key_table_already_optimal() {
 }
 
 /// Guard pins for the protobuf mapping — non-type statements that share a protobuf
-/// shape with type DDL must map to Irrelevant, not register phantom types. (Both guards showed
+/// shape with type DDL must map to no operation, not register phantom types. (Both guards showed
 /// up as surviving replace-with-true mutants before these tests.)
 mod pgq_guards {
     use crate::extract::DdlOp;
@@ -157,9 +157,9 @@ mod pgq_guards {
     #[test]
     fn non_type_define_stmts_are_irrelevant() {
         let ops = extract_pgq::extract("CREATE AGGREGATE sum2 (int) (sfunc = int4pl, stype = int4);").unwrap();
-        assert_eq!(ops, vec![DdlOp::Irrelevant]);
+        assert_eq!(ops, []);
         let ops = extract_pgq::extract("CREATE COLLATION nocase (provider = icu, locale = 'und');").unwrap();
-        assert_eq!(ops, vec![DdlOp::Irrelevant]);
+        assert_eq!(ops, []);
     }
 
     #[test]
@@ -175,7 +175,7 @@ mod pgq_guards {
                     subtype: Some(sub),
                 },
             ] => {
-                assert_eq!(name.key, "r8");
+                assert_eq!(name, "r8");
                 assert_eq!(sub.key, "int8");
             }
             other => panic!("unexpected ops: {other:?}"),

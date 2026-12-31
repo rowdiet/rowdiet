@@ -4,7 +4,7 @@
 //! [`Addition`]s, and what the model cannot absorb as [`Note`]s.
 
 use crate::catalog::{AssumedKind, Catalog, Resolved, TypeRef};
-use crate::extract::{DdlOp, RawColumn, RawName, Sniff, spelled};
+use crate::extract::{CreateTable, DdlOp, RawColumn, RawName, Sniff, spelled};
 use crate::layout::{self, Align, ColumnKind, Offsets, Place, Reorder, walk};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -369,7 +369,7 @@ impl Folder {
     /// columns it adds are in no [`Addition`], and it leaves no notes.
     pub fn apply(&mut self, mut ops: Vec<DdlOp>, origin: &Origin, ignored: bool) {
         // Whatever their written order, one ALTER TABLE drops columns before it adds any.
-        ops.sort_by_key(|op| !matches!(op, DdlOp::DropColumns { .. }));
+        ops.sort_by_key(|op| !matches!(op, DdlOp::DropColumn { .. }));
         self.judging = self.new && !ignored;
         for op in ops {
             self.apply_one(op, origin, ignored);
@@ -381,14 +381,14 @@ impl Folder {
     /// The table is only partly known from here on.
     pub fn apply_conditional(&mut self, mut op: DdlOp, origin: &Origin, ignored: bool) {
         match &mut op {
-            DdlOp::CreateTable {
+            DdlOp::CreateTable(CreateTable {
                 if_not_exists: tested, ..
-            }
+            })
             | DdlOp::AddColumn {
                 if_not_exists: tested, ..
             }
-            | DdlOp::DropColumns { if_exists: tested, .. }
-            | DdlOp::DropTables { if_exists: tested, .. } => *tested = true,
+            | DdlOp::DropColumn { if_exists: tested, .. }
+            | DdlOp::DropTable { if_exists: tested, .. } => *tested = true,
             _ => {}
         }
         let table = op.changed_table().filter(|table| !self.is_temporary(table)).cloned();
@@ -477,46 +477,17 @@ impl Folder {
             return;
         }
         match op {
-            DdlOp::CreateTable {
-                name,
-                columns,
-                pk_columns,
-                if_not_exists,
-                is_ctas,
-                incomplete_columns,
-                temporary,
-                partition_of,
-                like_source,
-            } => {
-                if temporary || name.key.starts_with("pg_temp.") {
-                    let detail = format!("table {} is temporary, so its columns do not count", name.display);
-                    self.note(origin, NoteKind::TempTableSkipped, detail);
-                    self.temporary.insert(name.key);
-                } else {
-                    self.create_table(
-                        name,
-                        columns,
-                        pk_columns,
-                        if_not_exists,
-                        is_ctas,
-                        incomplete_columns,
-                        partition_of,
-                        like_source,
-                        origin,
-                        ignored,
-                    );
-                }
-            }
+            DdlOp::CreateTable(table) => self.create_table(table, origin, ignored),
             DdlOp::AddColumn {
                 table,
                 column,
                 if_not_exists,
             } => self.add_column(table, column, if_not_exists, origin),
-            DdlOp::DropColumns {
+            DdlOp::DropColumn {
                 table,
-                columns,
+                column,
                 if_exists,
-            } => self.drop_columns(table, columns, if_exists, origin),
+            } => self.drop_column(table, column, if_exists, origin),
             DdlOp::RenameColumn { table, old, new } => self.rename_column(table, old, new, origin),
             DdlOp::RenameTable { table, new } => self.rename_table(table, new, origin),
             DdlOp::SetColumnType {
@@ -525,41 +496,30 @@ impl Folder {
                 type_ref,
             } => self.set_column_type(table, column, type_ref, origin),
             DdlOp::SetNotNull { table, column, value } => self.set_not_null(table, column, value, origin),
-            DdlOp::DropTables { names, if_exists } => self.drop_tables(names, if_exists, origin),
-            DdlOp::CreateEnum { name } => self.catalog.define_enum(name.key),
-            DdlOp::CreateComposite { name } => self.catalog.define_composite(name.key),
-            DdlOp::CreateRange { name, subtype } => self.catalog.define_range(name.key, subtype.as_ref()),
-            DdlOp::CreateDomain { name, base } => self.catalog.define_domain(name.key, &base),
-            DdlOp::DropTypes { names } => {
-                for name in names {
-                    self.catalog.drop_type(&name.key);
-                }
-            }
-            DdlOp::RenameType { name, new } => self.catalog.rename_type(&name.key, new.key),
-            DdlOp::Irrelevant => {}
+            DdlOp::DropTable { name, if_exists } => self.drop_table(name, if_exists, origin),
+            DdlOp::CreateEnum { name } => self.catalog.define_enum(name),
+            DdlOp::CreateComposite { name } => self.catalog.define_composite(name),
+            DdlOp::CreateRange { name, subtype } => self.catalog.define_range(name, subtype.as_ref()),
+            DdlOp::CreateDomain { name, base } => self.catalog.define_domain(name, &base),
+            DdlOp::DropType { name } => self.catalog.drop_type(&name),
+            DdlOp::RenameType { name, new } => self.catalog.rename_type(&name, new),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn create_table(
-        &mut self,
-        name: RawName,
-        columns: Vec<RawColumn>,
-        pk_columns: Vec<String>,
-        if_not_exists: bool,
-        is_ctas: bool,
-        incomplete_columns: bool,
-        partition_of: Option<RawName>,
-        like_source: Option<RawName>,
-        origin: &Origin,
-        ignored: bool,
-    ) {
-        let key = name.table_key().to_string();
-        let exists = self.tables.contains_key(&key) && self.order.contains(&key);
-        if exists && if_not_exists {
+    fn create_table(&mut self, create: CreateTable, origin: &Origin, ignored: bool) {
+        let CreateTable { name, columns, .. } = create;
+        if create.temporary || name.key.starts_with("pg_temp.") {
+            let detail = format!("table {} is temporary, so its columns do not count", name.display);
+            self.note(origin, NoteKind::TempTableSkipped, detail);
+            self.temporary.insert(name.key);
             return;
         }
-        if is_ctas {
+        let key = name.table_key().to_string();
+        let exists = self.tables.contains_key(&key) && self.order.contains(&key);
+        if exists && create.if_not_exists {
+            return;
+        }
+        if create.is_ctas {
             let detail = format!(
                 "table {}: the columns of CREATE TABLE AS SELECT are unknown",
                 name.display
@@ -576,7 +536,7 @@ impl Folder {
                 format!("table {} redefined, replacing the prior definition", name.display),
             );
         }
-        if incomplete_columns {
+        if create.incomplete_columns {
             let detail = format!(
                 "table {}: INHERITS, OF or a second LIKE gives it columns that are unknown",
                 name.display
@@ -585,9 +545,9 @@ impl Folder {
         }
         // A new partition has its parent's live columns, and no slots for the dropped ones (children
         // cannot add columns). Inherit them when the parent is in the set.
-        let mut incomplete = incomplete_columns;
+        let mut incomplete = create.incomplete_columns;
         let mut inherited: Vec<FoldedColumn> = Vec::new();
-        if let Some(parent) = &partition_of {
+        if let Some(parent) = &create.partition_of {
             match self.tables.get(parent.table_key()) {
                 Some(parent_table) => {
                     inherited.clone_from(&parent_table.columns);
@@ -602,7 +562,7 @@ impl Folder {
                     incomplete = true;
                 }
             }
-        } else if let Some(source) = &like_source {
+        } else if let Some(source) = &create.like_source {
             // Plain `(LIKE source)` reproduces the source's column names, types, and NOT-NULL, so
             // the copy's physical layout is the source's — expand it when the source is a known
             // table and nothing was declared alongside the LIKE. A LIKE mixed with explicit
@@ -654,10 +614,7 @@ impl Folder {
         }
         let mut seen: std::collections::HashSet<String> = table.columns.iter().map(|c| c.key.clone()).collect();
         for raw in columns {
-            let mut column = self.resolve_column(raw, origin);
-            if pk_columns.contains(&column.key) {
-                column.not_null = true;
-            }
+            let column = self.resolve_column(raw, origin);
             // Postgres rejects the whole statement over a repeated name, so a layout modeled
             // from it describes no applyable table: keep the first occurrence and say so.
             if !seen.insert(column.key.clone()) {
@@ -711,26 +668,24 @@ impl Folder {
         entry.push(folded);
     }
 
-    fn drop_columns(&mut self, table: RawName, columns: Vec<String>, if_exists: bool, origin: &Origin) {
-        for column in columns {
-            let entry = self.altered_table(&table, origin);
-            let existed = entry.columns.iter().any(|c| c.key == column);
-            if existed {
-                entry.columns.retain(|c| c.key != column);
-                entry.dropped_count += 1;
-                if entry.stage == Stage::Settled {
-                    entry.stage = Stage::Shrunk;
-                }
-                let detail = format!(
-                    "table {}: column {column} dropped, Postgres keeps the attribute slot, so \
-                     every row written from now on carries a null bitmap sized by the original \
-                     column count (included in the footprint)",
-                    table.display
-                );
-                self.note(origin, NoteKind::DroppedColumn, detail);
-            } else if !if_exists {
-                self.unknown_column(&table, &column, origin);
+    fn drop_column(&mut self, table: RawName, column: String, if_exists: bool, origin: &Origin) {
+        let entry = self.altered_table(&table, origin);
+        let existed = entry.columns.iter().any(|c| c.key == column);
+        if existed {
+            entry.columns.retain(|c| c.key != column);
+            entry.dropped_count += 1;
+            if entry.stage == Stage::Settled {
+                entry.stage = Stage::Shrunk;
             }
+            let detail = format!(
+                "table {}: column {column} dropped, Postgres keeps the attribute slot, so \
+                 every row written from now on carries a null bitmap sized by the original \
+                 column count (included in the footprint)",
+                table.display
+            );
+            self.note(origin, NoteKind::DroppedColumn, detail);
+        } else if !if_exists {
+            self.unknown_column(&table, &column, origin);
         }
     }
 
@@ -799,17 +754,15 @@ impl Folder {
         }
     }
 
-    fn drop_tables(&mut self, names: Vec<RawName>, if_exists: bool, origin: &Origin) {
-        for name in names {
-            if self.temporary.remove(&name.key) {
-                continue;
-            }
-            if self.tables.remove(name.table_key()).is_some() {
-                self.order.retain(|key| key != name.table_key());
-            } else if !if_exists {
-                let detail = format!("DROP TABLE {}: no migration creates this table", name.display);
-                self.note(origin, NoteKind::AlterUnknownTable, detail);
-            }
+    fn drop_table(&mut self, name: RawName, if_exists: bool, origin: &Origin) {
+        if self.temporary.remove(&name.key) {
+            return;
+        }
+        if self.tables.remove(name.table_key()).is_some() {
+            self.order.retain(|key| key != name.table_key());
+        } else if !if_exists {
+            let detail = format!("DROP TABLE {}: no migration creates this table", name.display);
+            self.note(origin, NoteKind::AlterUnknownTable, detail);
         }
     }
 
