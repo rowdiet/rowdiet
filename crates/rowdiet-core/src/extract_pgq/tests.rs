@@ -251,6 +251,7 @@ fn statements_with_less_common_parts() {
     assert_eq!((unlogged.name.key.as_str(), unlogged.columns.len()), ("ul", 1));
     assert!(create("CREATE TABLE snap AS SELECT 1 AS one").is_ctas);
     assert_eq!(extract("CREATE MATERIALIZED VIEW snap AS SELECT 1 AS one").unwrap(), []);
+    assert_eq!(extract("ALTER VIEW v RENAME COLUMN a TO b").unwrap(), []);
 }
 
 #[test]

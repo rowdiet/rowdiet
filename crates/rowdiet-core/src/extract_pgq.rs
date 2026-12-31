@@ -83,7 +83,7 @@ fn map_create_table(cs: &pb::CreateStmt) -> Option<DdlOp> {
     let mut copied: Vec<RawName> = parents.filter(|_| is_partition).collect();
     let mut columns = Vec::new();
     let mut pk_columns: Vec<String> = Vec::new();
-    for elt in cs.table_elts.iter().chain(cs.constraints.iter()) {
+    for elt in &cs.table_elts {
         match elt.node.as_ref() {
             // Without a type it only sets options for a column of the parent, or of the type behind `OF`.
             Some(NodeEnum::ColumnDef(cd)) => columns.extend(map_column(cd)),
@@ -214,11 +214,13 @@ fn map_alter_cmd(table: &RawName, cmd: &pb::AlterTableCmd) -> Vec<DdlOp> {
 
 fn map_rename(rs: &pb::RenameStmt) -> Option<DdlOp> {
     match rs.rename_type() {
-        pb::ObjectType::ObjectColumn => Some(DdlOp::RenameColumn {
-            table: rangevar_name(rs.relation.as_ref()?),
-            old: rs.subname.clone(),
-            new: rs.newname.clone(),
-        }),
+        pb::ObjectType::ObjectColumn if rs.relation_type() == pb::ObjectType::ObjectTable => {
+            Some(DdlOp::RenameColumn {
+                table: rangevar_name(rs.relation.as_ref()?),
+                old: rs.subname.clone(),
+                new: rs.newname.clone(),
+            })
+        }
         pb::ObjectType::ObjectTable => {
             let table = rs.relation.as_ref()?;
             // The new name comes without a schema, and the table stays in its own.
