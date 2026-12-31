@@ -32,13 +32,13 @@ Gotchas:
 - `-fvisibility=default` is required for bindgen to see the symbols.
 - EH encoding is **exnref** (`-wasm-use-legacy-eh=false`): all major browsers since 2025 and
   current wasmtime/V8. For an older browser floor, rebuild with legacy EH.
-- Measured size: 1.8 MB, 455 KB with gzip.
+- Measured size: 1.8 MB, 443 KB with gzip.
 
 ## Loader contract
 
-- The module imports nine functions of WASI preview 1. It has no files, no input and no environment, so a
-  loader answers most of them with an error number: see `loader.js` of the website. The JVM library takes the
-  functions of Chicory.
+- The module imports nine functions of WASI preview 1. It has no files, no input and no environment, so each
+  of them takes a loader a few lines at most: see `loader.js` of the website. The JVM library takes the
+  functions of Endive.
 - It is a reactor: call `_initialize` before any `rowdiet_*` export.
 - Use an instance for one call. The module frees nothing.
 - `rowdiet_lint` returns a packed u64. In JavaScript: `Number(v >> 32n)` and `Number(v & 0xffffffffn)`.

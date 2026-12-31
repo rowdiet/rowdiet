@@ -18,9 +18,8 @@ cd "$ROOT"
 cargo build --profile wasm --target wasm32-wasip1 -p rowdiet-wasm "$@"
 # Optional size pass (brew install binaryen). The feature flags matter: the module carries real
 # wasm-EH (exnref) from the sjlj lowering.
-# JVM consumers (Chicory) interpret a function that is too large for one JVM method, as the two
-# parser functions of PostgreSQL are. Without the one-caller cap -Oz moves more code into them, and
-# an analysis on the JVM takes 2 to 5 % longer.
+# Keep the one-caller cap. Without it -Oz merges so much into one function that Endive, which
+# compiles the module for rowdiet-jvm, cannot split it into methods of the JVM.
 if command -v wasm-opt >/dev/null 2>&1; then
   wasm-opt -Oz --one-caller-inline-max-function-size=500 \
     --enable-exception-handling --enable-bulk-memory --enable-nontrapping-float-to-int \

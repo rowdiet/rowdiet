@@ -2,7 +2,7 @@
 //!
 //! Built as a *reactor* (cdylib, no `_start`): a host calls `_initialize` before any `rowdiet_*` export.
 //!
-//! ABI (v1), for one call per instance. The module frees nothing, because a new instance costs a host next to
+//! ABI, for one call per instance. The module frees nothing, because a new instance costs a host next to
 //! nothing and an instance that gave up is not to be used again:
 //! - `rowdiet_alloc(len) -> ptr` — allocate an input buffer, write UTF-8 JSON into it.
 //! - `rowdiet_lint(ptr, len) -> u64` — analyze; returns `(out_ptr << 32) | out_len` (a wasm32

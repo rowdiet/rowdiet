@@ -192,7 +192,7 @@ pub struct TableReport {
 pub struct ColumnReport {
     /// Column name (display spelling).
     pub name: String,
-    /// Declared type as written.
+    /// Declared type, with the name that the grammar of PostgreSQL gives it, such as `int8`.
     pub type_display: String,
     /// Declared or implied NOT NULL.
     pub not_null: bool,
