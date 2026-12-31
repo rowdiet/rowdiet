@@ -101,6 +101,14 @@ fn hidden_entries_are_skipped_but_a_hidden_root_works() {
 }
 
 #[test]
+fn a_file_in_another_encoding_is_read() {
+    let folder = Folder::new("latin", &[("V1.sql", "")]);
+    std::fs::write(folder.0.join("V1.sql"), b"CREATE TABLE t (a int); -- caf\xe9").unwrap();
+    let analysis = analyze_dir(&folder.0, &Config::default()).unwrap();
+    assert_eq!(analysis.tables.len(), 1);
+}
+
+#[test]
 fn a_directory_without_sql_is_an_error() {
     let folder = Folder::new("empty", &[("readme.txt", "not sql")]);
     let error = analyze_dir(&folder.0, &Config::default()).unwrap_err();

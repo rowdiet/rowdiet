@@ -441,6 +441,23 @@ fn an_unreadable_table_warns() {
 }
 
 #[test]
+fn a_type_can_be_described() {
+    let dir = TempDir::new("assume", &[("V1.sql", "CREATE TABLE t (a int, b ean13, c int);")]);
+    let run = |spec: &str| bin().arg(&dir.0).args(["--assume-type", spec]).output().unwrap();
+    let out = run("ean13=fixed:8:d");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).contains("V1.sql:1: t wastes about 8 bytes per row\n"),
+        "{}",
+        stdout(&out)
+    );
+    let out = run("ean13=fixed:8");
+    let message = String::from_utf8(out.stderr).unwrap();
+    let usage = "rowdiet: --assume-type `ean13=fixed:8`: expected NAME=varlena:ALIGN or NAME=fixed:LEN:ALIGN\n";
+    assert_eq!((out.status.code(), message.as_str()), (Some(2), usage));
+}
+
+#[test]
 fn a_file_that_two_paths_name_counts_once() {
     let dir = TempDir::new("twice", &[("V1.sql", "CREATE TABLE t (id bigint);")]);
     let paths = [".", "V1.sql", "./V1.sql"].map(|path| dir.0.join(path));

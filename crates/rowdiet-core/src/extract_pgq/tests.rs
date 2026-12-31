@@ -120,7 +120,7 @@ fn not_null_detection() {
 
 #[test]
 fn table_level_primary_key() {
-    let columns = create_columns("CREATE TABLE t3 (a int, b int, c int, PRIMARY KEY (a, b))");
+    let columns = create_columns("CREATE TABLE t3 (a int, b int, c int UNIQUE, PRIMARY KEY (a, b), UNIQUE (c))");
     let nn: Vec<bool> = columns.iter().map(|c| c.not_null).collect();
     assert_eq!(nn, vec![true, true, false]);
 }

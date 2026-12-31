@@ -192,6 +192,31 @@ fn a_change_to_a_missing_column_is_noted() {
 }
 
 #[test]
+fn a_column_that_exists_already_is_noted() {
+    for (add, expected) in [
+        ("ADD a bigint", &[NoteKind::DuplicateColumn][..]),
+        ("ADD IF NOT EXISTS a bigint", &[]),
+    ] {
+        let (tables, notes) = folded(&["CREATE TABLE t (a int)", &format!("ALTER TABLE t {add}")]);
+        assert_eq!(
+            (tables[0].columns.len(), kinds(&notes).as_slice()),
+            (1, expected),
+            "{add}"
+        );
+    }
+}
+
+#[test]
+fn a_dropped_type_is_unknown() {
+    let (_, notes) = folded(&[
+        "CREATE TYPE mood AS ENUM ('ok')",
+        "DROP TYPE mood",
+        "CREATE TABLE t (m mood)",
+    ]);
+    assert_eq!(kinds(&notes), [NoteKind::UnknownType]);
+}
+
+#[test]
 fn older_migrations_leave_no_notes() {
     let mut folder = Folder::new(BTreeMap::new());
     for (new, sql) in [
