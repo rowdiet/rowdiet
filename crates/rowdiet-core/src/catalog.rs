@@ -3,7 +3,7 @@
 //! vendored built-in table. An unknown name is flagged, and counts as [`UNKNOWN`].
 
 use crate::Error;
-use crate::extract::written_name;
+use crate::extract::{TypeRef, written_name};
 use crate::layout::{Align, ColumnKind};
 use std::collections::BTreeMap;
 
@@ -18,20 +18,6 @@ const fn fixed(len: u64, align: Align) -> ColumnKind {
 /// A type whose values can have any length.
 const fn text(align: Align) -> ColumnKind {
     ColumnKind::Varlena { align, usual_len: None }
-}
-
-/// A type name as extracted from DDL.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypeRef {
-    /// Normalized lookup key: unquoted names lowercased, qualification stripped to the last
-    /// component (the catalog is unqualified).
-    pub key: String,
-    /// The full spelling as written, for reports.
-    pub display: String,
-    /// The first number in parentheses, which is the length of a `char(n)`.
-    pub char_len: Option<u64>,
-    /// Postgres stores an array in the same way for any number of `[]`.
-    pub is_array: bool,
 }
 
 /// The resolver for one analysis run. Lookup layers, first hit wins: session-defined types

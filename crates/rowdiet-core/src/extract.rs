@@ -1,6 +1,5 @@
 //! What a statement does to the tables, as [`DdlOp`]s, and what the words of an unreadable one still tell.
 
-use crate::catalog::TypeRef;
 use crate::split::{find_words, words};
 
 /// An object name as parsed: display spelling plus normalized identity key.
@@ -33,6 +32,20 @@ pub struct RawColumn {
     pub not_null: bool,
     /// `GENERATED ALWAYS AS (…) STORED`: computed from other columns.
     pub generated: bool,
+}
+
+/// A type name as extracted from DDL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeRef {
+    /// Normalized lookup key: unquoted names lowercased, qualification stripped to the last
+    /// component (the catalog is unqualified).
+    pub key: String,
+    /// The full spelling as written, for reports.
+    pub display: String,
+    /// The first number in parentheses, which is the length of a `char(n)`.
+    pub char_len: Option<u64>,
+    /// Postgres stores an array in the same way for any number of `[]`.
+    pub is_array: bool,
 }
 
 /// One effect of a statement on one table or type.

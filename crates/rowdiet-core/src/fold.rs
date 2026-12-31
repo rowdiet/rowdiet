@@ -3,8 +3,8 @@
 //! type/nullability changes edit in place. What each new migration adds comes out as
 //! [`Addition`]s, and what the model cannot absorb as [`Note`]s.
 
-use crate::catalog::{Catalog, TypeRef, UNKNOWN};
-use crate::extract::{CreateTable, DdlOp, RawColumn, RawName, Sniff, spelled};
+use crate::catalog::{Catalog, UNKNOWN};
+use crate::extract::{CreateTable, DdlOp, RawColumn, RawName, Sniff, TypeRef, spelled};
 use crate::layout::{self, Align, ColumnKind, Offsets, Place, Reorder, walk};
 use std::collections::{BTreeMap, BTreeSet};
 

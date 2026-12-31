@@ -7,8 +7,7 @@
 //! `pg_catalog.bpchar` with no typmod (meaning char(1)) while a literal `bpchar` arrives
 //! unqualified (meaning unlimited).
 
-use crate::catalog::TypeRef;
-use crate::extract::{CreateTable, DdlOp, RawColumn, RawName, spelled};
+use crate::extract::{CreateTable, DdlOp, RawColumn, RawName, TypeRef, spelled};
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
 
