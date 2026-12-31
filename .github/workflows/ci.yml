@@ -3,6 +3,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 # Superseded runs are cancelled.
 concurrency:
@@ -46,6 +47,11 @@ jobs:
           wasm-opt --version
       - name: full verification matrix
         run: ./scripts/ci.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rowdiet_wasm
+          path: target/wasm32-wasip1/wasm/rowdiet_wasm.wasm
+          if-no-files-found: error
 
   # Proves the declared rust-version: the workspace must check on the floor toolchain.
   msrv:
