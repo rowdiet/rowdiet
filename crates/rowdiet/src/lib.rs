@@ -149,15 +149,16 @@ fn gather_sources(paths: &[String]) -> Result<Vec<SqlSource>, String> {
     let mut is_new = |file: &PathBuf| seen.insert(std::fs::canonicalize(file).unwrap_or_else(|_| file.clone()));
     for raw in paths {
         if raw == "-" {
-            let mut sql = String::new();
+            let mut sql = Vec::new();
             std::io::stdin()
-                .read_to_string(&mut sql)
+                .read_to_end(&mut sql)
                 .map_err(|e| format!("stdin: {e}"))?;
+            let source = SqlSource::from_bytes("<stdin>", sql);
             // Behind a pipe this means that the command in front of it has failed.
-            if sql.trim().is_empty() {
+            if source.sql.trim().is_empty() {
                 return Err("stdin is empty".to_string());
             }
-            sources.push(SqlSource::new("<stdin>", sql));
+            sources.push(source);
             continue;
         }
         let path = Path::new(raw);

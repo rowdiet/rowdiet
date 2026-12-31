@@ -19,10 +19,10 @@ fn fixtures(sub: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(sub)
 }
 
-fn run_with_stdin(command: &mut Command, sql: &str) -> Output {
+fn run_with_stdin(command: &mut Command, sql: impl AsRef<[u8]>) -> Output {
     let piped = command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = piped.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(sql.as_bytes()).unwrap();
+    child.stdin.take().unwrap().write_all(sql.as_ref()).unwrap();
     child.wait_with_output().unwrap()
 }
 
@@ -321,6 +321,12 @@ fn stdin_source() {
         "{}",
         stdout(&out)
     );
+}
+
+#[test]
+fn a_wrong_byte_in_stdin_stops_nothing() {
+    let sql = b"CREATE TABLE t (a int, b bigint, c int, d bigint); -- caf\xe9";
+    assert_eq!(run_with_stdin(bin().arg("-"), sql).status.code(), Some(1));
 }
 
 #[test]

@@ -87,6 +87,13 @@ impl SqlSource {
             sql: sql.into(),
         }
     }
+
+    /// A source from the bytes of a file. Invalid UTF-8 becomes U+FFFD, so encoding damage cannot abort an analysis.
+    pub fn from_bytes(name: impl Into<String>, sql: Vec<u8>) -> Self {
+        // `from_utf8_lossy(&sql).into_owned()` alone would copy every valid file a second time.
+        let sql = String::from_utf8(sql).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        Self::new(name, sql)
+    }
 }
 
 /// Analyze migrations. Each source is one, and those with a version in their name are replayed in the

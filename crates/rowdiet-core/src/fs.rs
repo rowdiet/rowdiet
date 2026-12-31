@@ -48,17 +48,13 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-/// Read one file into a [`SqlSource`] named by the path as given. Bytes are decoded lossily
-/// (invalid UTF-8 becomes U+FFFD), so encoding damage cannot abort an analysis.
+/// Read one file into a [`SqlSource`] named by the path as given.
 ///
 /// # Errors
 ///
 /// The underlying [`std::fs::read`] failure, unchanged.
 pub fn read_source(path: &Path) -> io::Result<SqlSource> {
-    // `from_utf8_lossy(&bytes).into_owned()` alone would copy every valid file a second time.
-    let sql = String::from_utf8(std::fs::read(path)?)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-    Ok(SqlSource::new(path.display().to_string(), sql))
+    Ok(SqlSource::from_bytes(path.display().to_string(), std::fs::read(path)?))
 }
 
 /// The guard for a `#[test]`, or for the moment before the migration runner starts:
