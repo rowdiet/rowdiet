@@ -80,8 +80,13 @@ fn the_text_of_an_error_stays_on_its_line() {
 fn bad_input_reports_error() {
     assert!(error("not json").starts_with("bad input JSON"));
     assert!(error(r#"{"sources": [], "assume": ["nope"]}"#).contains("assume-type"));
-    let error = error(r#"{"sources": [], "baseline": "{}"}"#);
-    assert!(error.starts_with("bad input JSON: unknown field `baseline`"), "{error}");
+    for input in [
+        r#"{"sources": [], "baseline": "{}"}"#,
+        r#"{"sources": [{"name": "a.sql", "sql": "", "baseline": ""}]}"#,
+    ] {
+        let error = error(input);
+        assert!(error.starts_with("bad input JSON: unknown field `baseline`"), "{error}");
+    }
 }
 
 #[test]
