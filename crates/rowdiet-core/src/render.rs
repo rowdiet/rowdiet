@@ -81,7 +81,7 @@ fn command(level: &str, origin: &Origin, message: &str) -> String {
 }
 
 fn warnings(analysis: &Analysis) -> impl Iterator<Item = &Note> {
-    analysis.notes.iter().filter(|note| note.kind.is_warning())
+    analysis.notes.iter().filter(|note| note.warning)
 }
 
 fn place(origin: &Origin) -> String {

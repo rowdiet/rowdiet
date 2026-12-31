@@ -27,7 +27,7 @@ pub struct Analysis {
 impl Analysis {
     /// Nothing to change, and nothing that rowdiet could not read.
     pub fn is_clean(&self) -> bool {
-        self.findings.is_empty() && !self.notes.iter().any(|note| note.kind.is_warning())
+        self.findings.is_empty() && !self.notes.iter().any(|note| note.warning)
     }
 
     pub(crate) fn of(folded: Folded, migrations: usize, after: Option<Version>) -> Self {

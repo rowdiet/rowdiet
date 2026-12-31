@@ -193,10 +193,10 @@ Like the command, `rowdiet-core` needs a C compiler and libclang. For WebAssembl
   because they describe a typical row. `padding` includes the space at the end of the row, and
   `avoidable_bytes_per_row` is 0 below 3 bytes. `gaps` has the padding in front of each column and at the end,
   for the written and for the suggested order, and replaces `pad_before`. `header` replaces `dropped_columns`.
-  `type_display` has the names that the grammar of PostgreSQL gives, such as `int8`. The `name` of a table leaves
-  out the schema `public`. `altered_in`, `any_nullable`, `assumed_types`, `fail_over`, `known_type`,
-  `layout_signature`, `offset` and `proven_short` are gone, and so are the notes `alter_skipped_table`,
-  `empty_scan` and `unused_ignore_marker`.
+  `warning` says whether the report prints a note. `type_display` has the names that the grammar of PostgreSQL
+  gives, such as `int8`. The `name` of a table leaves out the schema `public`. `altered_in`, `any_nullable`,
+  `assumed_types`, `fail_over`, `known_type`, `layout_signature`, `offset` and `proven_short` are gone, and so
+  are the notes `alter_skipped_table`, `empty_scan` and `unused_ignore_marker`.
 - **WebAssembly module.** The output is no JSON object but four texts with a NUL byte between them: the result
   in one word, the finished report, the workflow commands, and the JSON of the command. An error has only the
   first two. An unknown key in the input is an error. `rowdiet_free` is gone, because each instance is for one

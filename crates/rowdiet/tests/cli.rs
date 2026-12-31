@@ -192,6 +192,7 @@ CREATE TABLE t (a boolean, b bigint, c char(3), d bigint);";
             "notes": [{
                 "origin": at(1),
                 "kind": "unknown_type",
+                "warning": true,
                 "detail": "type wat_type is unknown and counts as text (describe it with --assume-type, with assumeTypes in Gradle and Maven, or with Config::assume)",
             }],
         },

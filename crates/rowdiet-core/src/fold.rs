@@ -68,9 +68,7 @@ pub enum NoteKind {
 }
 
 impl NoteKind {
-    /// Whether the report prints it, because something in a new migration was not checked, or only
-    /// by a guess. The other kinds are for readers of the JSON.
-    pub fn is_warning(self) -> bool {
+    fn is_warning(self) -> bool {
         match self {
             Self::SkippedStatement | Self::UnknownType => true,
             Self::AlterUnknownTable
@@ -92,8 +90,11 @@ impl NoteKind {
 pub struct Note {
     /// The statement that caused it.
     pub origin: Origin,
-    /// Category for renderers.
+    /// What it is about.
     pub kind: NoteKind,
+    /// Whether the report prints it, because something in a new migration was not checked, or only
+    /// by a guess. The other notes are for readers of the JSON.
+    pub warning: bool,
     /// Ready-to-print explanation.
     pub detail: String,
 }
@@ -804,12 +805,14 @@ impl Folder {
 
     fn note(&mut self, origin: &Origin, kind: NoteKind, detail: String) {
         if self.judging {
-            if kind.is_warning() {
+            let warning = kind.is_warning();
+            if warning {
                 self.warned.insert(origin.source.clone());
             }
             self.notes.push(Note {
                 origin: origin.clone(),
                 kind,
+                warning,
                 detail,
             });
         }
