@@ -28,18 +28,11 @@ use rowdiet_core::{Config, SqlSource, Version, analyze_sources, parse_assume_spe
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
-    sources: Vec<InputSource>,
+    sources: Vec<SqlSource>,
     #[serde(default)]
     assume: Vec<String>,
     #[serde(default)]
     after: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InputSource {
-    name: String,
-    sql: String,
 }
 
 /// Analyze input JSON (crate-doc schema) and return the output JSON. Every failure (malformed input,
@@ -65,22 +58,14 @@ fn lint(input: &str) -> Result<String, String> {
             .map(|spec| parse_assume_spec(spec).map_err(|e| e.to_string()))
             .collect::<Result<_, _>>()?,
     };
-    let sources: Vec<SqlSource> = input
-        .sources
-        .into_iter()
-        .map(|s| SqlSource {
-            name: s.name,
-            sql: s.sql,
-        })
-        .collect();
-    let analysis = analyze_sources(&sources, &config).map_err(|e| e.to_string())?;
+    let analysis = analyze_sources(&input.sources, &config).map_err(|e| e.to_string())?;
     let value = serde_json::json!({
         "rowdiet": env!("CARGO_PKG_VERSION"),
         "text": render::text(&analysis),
         "github": render::github(&analysis),
-        "analysis": serde_json::to_value(&analysis).map_err(|e| e.to_string())?,
+        "analysis": analysis,
     });
-    serde_json::to_string(&value).map_err(|e| e.to_string())
+    Ok(value.to_string())
 }
 
 /// Allocate a zero-filled `len`-byte input buffer for the host to write UTF-8 JSON into.

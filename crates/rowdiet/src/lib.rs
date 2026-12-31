@@ -106,7 +106,7 @@ fn run(cli: &Cli) -> Result<Analysis, String> {
     match format {
         Format::Text => print(&(render::text(&analysis) + &start_hint(&analysis)))?,
         Format::Github => print(&(render::github(&analysis) + &start_hint(&analysis)))?,
-        Format::Json => print(&(json(&analysis)? + "\n"))?,
+        Format::Json => print(&json(&analysis))?,
     }
     Ok(analysis)
 }
@@ -128,15 +128,10 @@ fn print(report: &str) -> Result<(), String> {
     }
 }
 
-fn json(analysis: &Analysis) -> Result<String, String> {
-    let value = serde_json::json!({
-        "rowdiet": env!("CARGO_PKG_VERSION"),
-        "analysis": serde_json::to_value(analysis).map_err(|e| e.to_string())?,
-    });
+fn json(analysis: &Analysis) -> String {
+    let value = serde_json::json!({ "rowdiet": env!("CARGO_PKG_VERSION"), "analysis": analysis });
     // `##` only occurs inside strings, where `\u0023` decodes back to the same character.
-    serde_json::to_string_pretty(&value)
-        .map(|s| s.replace("##", "#\\u0023"))
-        .map_err(|e| e.to_string())
+    format!("{value:#}\n").replace("##", "#\\u0023")
 }
 
 /// GitHub finds the file of an annotation by its path in the repository, while the paths on the

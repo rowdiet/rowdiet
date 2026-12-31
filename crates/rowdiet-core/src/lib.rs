@@ -67,8 +67,9 @@ pub struct Config {
     pub assume: BTreeMap<String, ColumnKind>,
 }
 
-/// One SQL input, typically a migration file.
-#[derive(Debug, Clone)]
+/// One SQL input, typically a migration file. The WebAssembly module reads it from JSON.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SqlSource {
     /// Where the SQL came from; appears verbatim in origins, reports, and notes (a path, for
     /// file-based callers). A migration has its [`Version`] here.

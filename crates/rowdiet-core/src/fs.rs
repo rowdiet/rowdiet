@@ -55,20 +55,10 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
 ///
 /// The underlying [`std::fs::read`] failure, unchanged.
 pub fn read_source(path: &Path) -> io::Result<SqlSource> {
-    let bytes = std::fs::read(path)?;
-    Ok(SqlSource {
-        name: path.display().to_string(),
-        sql: decode_lossy(bytes),
-    })
-}
-
-/// UTF-8 decode with U+FFFD replacement, reusing the buffer on the (universal) valid case —
-/// `from_utf8_lossy(&bytes).into_owned()` would copy every file byte a second time.
-fn decode_lossy(bytes: Vec<u8>) -> String {
-    match String::from_utf8(bytes) {
-        Ok(sql) => sql,
-        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-    }
+    // `from_utf8_lossy(&bytes).into_owned()` alone would copy every valid file a second time.
+    let sql = String::from_utf8(std::fs::read(path)?)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    Ok(SqlSource::new(path.display().to_string(), sql))
 }
 
 /// The guard for a `#[test]`, or for the moment before the migration runner starts:
@@ -83,12 +73,9 @@ pub fn analyze_dir(dir: impl AsRef<Path>, config: &Config) -> io::Result<Analysi
     let at = |path: &Path, error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()));
     let mut sources = Vec::new();
     for path in collect_sql_files(dir).map_err(|error| at(dir, error))? {
-        let bytes = std::fs::read(&path).map_err(|error| at(&path, error))?;
-        let name = path.strip_prefix(dir).unwrap_or(&path).display().to_string();
-        sources.push(SqlSource {
-            name,
-            sql: decode_lossy(bytes),
-        });
+        let mut source = read_source(&path).map_err(|error| at(&path, error))?;
+        source.name = path.strip_prefix(dir).unwrap_or(&path).display().to_string();
+        sources.push(source);
     }
     crate::analyze_sources(&sources, config).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
