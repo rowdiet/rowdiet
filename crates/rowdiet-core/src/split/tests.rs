@@ -39,6 +39,8 @@ fn estring_backslash_escape_keeps_string_open() {
     let stmts = split("INSERT INTO t VALUES (E'a\\';b');INSERT INTO t VALUES (2);");
     assert_eq!(stmts.len(), 2);
     assert!(stmts[0].text.contains(";b"));
+    let doubled = r"SELECT E'it''s \'; b'";
+    assert_eq!(split(doubled)[0].text, doubled);
 }
 
 #[test]

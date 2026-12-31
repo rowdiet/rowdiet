@@ -43,10 +43,6 @@ impl<'a> Cursor<'a> {
         self.b[self.i]
     }
 
-    fn peek(&self, ahead: usize) -> Option<u8> {
-        self.b.get(self.i + ahead).copied()
-    }
-
     fn starts(&self, pair: &[u8]) -> bool {
         self.b[self.i..].starts_with(pair)
     }
@@ -121,7 +117,7 @@ impl<'a> Cursor<'a> {
                     self.bump();
                     self.bump();
                 }
-                b'\'' if self.peek(1) == Some(b'\'') => {
+                b'\'' if self.starts(b"''") => {
                     self.bump();
                     self.bump();
                 }
@@ -134,21 +130,13 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// A doubled quote ends one name and begins another, which comes to the same here.
     fn skip_double_quoted(&mut self) {
         self.bump();
-        while !self.done() {
-            match self.at() {
-                b'"' if self.peek(1) == Some(b'"') => {
-                    self.bump();
-                    self.bump();
-                }
-                b'"' => {
-                    self.bump();
-                    return;
-                }
-                _ => self.bump(),
-            }
+        while !self.done() && self.at() != b'"' {
+            self.bump();
         }
+        self.bump();
     }
 
     /// False when the cursor sits on neither a comment nor a quote.
@@ -226,7 +214,7 @@ pub fn split(sql: &str) -> Vec<RawStatement> {
             }
             w if w.is_ascii_whitespace() => c.bump(),
             _ => {
-                out.content(&c);
+                out.open.get_or_insert((c.i, c.line));
                 if !c.skip_comment_or_quoted() {
                     c.bump();
                 }
@@ -260,12 +248,6 @@ impl<'a> Splitter<'a> {
             ended_on: 0,
             ignored: false,
             undoes: false,
-        }
-    }
-
-    fn content(&mut self, c: &Cursor) {
-        if self.open.is_none() {
-            self.open = Some((c.i, c.line));
         }
     }
 
@@ -440,14 +422,10 @@ fn dollar_quoted_body(text: &str) -> Option<(&str, u32)> {
 /// `a$b$c` has none). Returns the index just past the closing `$` of the opening tag.
 fn dollar_tag_end(b: &[u8], start: usize) -> Option<usize> {
     let in_a_name = start > 0 && ident_byte(b[start - 1]);
-    if b.get(start) != Some(&b'$') || in_a_name || b.get(start + 1).is_some_and(u8::is_ascii_digit) {
-        return None;
-    }
-    let mut j = start + 1;
-    while j < b.len() && ident_byte(b[j]) {
-        j += 1;
-    }
-    if j < b.len() && b[j] == b'$' { Some(j + 1) } else { None }
+    let tag = b[start..].strip_prefix(b"$").filter(|_| !in_a_name)?;
+    let name = tag.split(|&c| !ident_byte(c)).next()?;
+    let closed = tag.get(name.len()) == Some(&b'$') && !name.first().is_some_and(u8::is_ascii_digit);
+    closed.then_some(start + name.len() + 2)
 }
 
 #[cfg(test)]
