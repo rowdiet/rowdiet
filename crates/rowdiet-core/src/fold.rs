@@ -9,8 +9,7 @@ use crate::layout::{self, Align, ColumnKind, Offsets, Place, Reorder, walk};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where a statement came from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Origin {
     /// The [`SqlSource::name`](crate::SqlSource::name) the statement was read from (a path, for
     /// file-based callers).
@@ -37,8 +36,8 @@ impl std::fmt::Display for Origin {
 }
 
 /// Stable category tag of a [`Note`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize), serde(rename_all = "snake_case"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum NoteKind {
     /// A statement did not parse, so the table it creates or alters is incomplete.
@@ -88,8 +87,7 @@ impl NoteKind {
 }
 
 /// Something that limits the analysis, or that explains a number in it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct Note {
     /// The statement that caused it.

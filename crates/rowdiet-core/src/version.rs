@@ -146,7 +146,6 @@ impl std::str::FromStr for Version {
 }
 
 /// Written as its [`Display`](std::fmt::Display) text.
-#[cfg(feature = "serde")]
 impl serde::Serialize for Version {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)

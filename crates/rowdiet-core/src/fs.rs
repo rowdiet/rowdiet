@@ -1,4 +1,4 @@
-//! Filesystem conveniences (not compiled for wasm targets — disable the default `fs` feature).
+//! Filesystem conveniences.
 
 use crate::{Analysis, Config, SqlSource};
 use std::io;

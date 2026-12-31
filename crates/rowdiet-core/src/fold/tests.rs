@@ -277,7 +277,6 @@ fn older_migrations_leave_no_notes() {
     );
 }
 
-#[cfg(feature = "serde")]
 #[test]
 fn note_kinds_keep_their_names_in_json() {
     for (kind, name) in [

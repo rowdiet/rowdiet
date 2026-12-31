@@ -7,10 +7,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 echo "== fmt"
 cargo fmt --all --check
-echo "== clippy (all features, deny warnings)"
-cargo clippy --workspace --all-features -- -D warnings
-echo "== tests (all features)"
-cargo test --workspace --all-features
+echo "== clippy (deny warnings)"
+cargo clippy --workspace -- -D warnings
+echo "== tests"
+cargo test --workspace
 WASI_SDK="${WASI_SDK:-/opt/wasi-sdk-33.0}"
 if [ -d "$WASI_SDK" ] && command -v wasmtime >/dev/null 2>&1; then
     echo "== wasip1 module + wasmtime smoke"

@@ -5,8 +5,7 @@ use crate::layout::{self, ColumnKind, Move, Offsets, Place, Reorder, SAMPLE_ROWS
 use crate::version::Version;
 
 /// The complete result of one analysis run. Prints as the text report.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[non_exhaustive]
 pub struct Analysis {
     /// The column orders to change, in the order of the migrations.
@@ -52,8 +51,7 @@ impl Analysis {
 }
 
 /// What the check looked at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct Checked {
     /// All migrations, or those after [`Analysis::after`].
@@ -65,8 +63,7 @@ pub struct Checked {
 }
 
 /// Columns whose order wastes space, and the edit that saves it.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[non_exhaustive]
 pub struct Finding {
     /// The statement to edit.
@@ -153,8 +150,7 @@ fn adapt(addition: &Addition) -> String {
 
 /// One table's full analysis: identity, provenance, per-column layout, and what the best order
 /// would save if the table were created anew.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[non_exhaustive]
 pub struct TableReport {
     /// What identifies the table: its name in lower case, unless the DDL quotes it, and without the schema
@@ -195,8 +191,7 @@ pub struct TableReport {
 }
 
 /// One column, as placed in the table's current physical order.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[non_exhaustive]
 pub struct ColumnReport {
     /// Column name (display spelling).
@@ -213,8 +208,7 @@ pub struct ColumnReport {
 
 /// Layout numbers for one column order — [`TableReport::current`] and
 /// [`TableReport::suggested`] each hold one.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[non_exhaustive]
 pub struct OrderStats {
     /// Padding in a typical row, bytes: between columns, and at the end up to a multiple of 8.

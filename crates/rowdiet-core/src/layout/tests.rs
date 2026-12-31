@@ -395,7 +395,6 @@ fn null_bitmap_thresholds() {
     assert_eq!(null_thoff(73), 40);
 }
 
-#[cfg(feature = "serde")]
 #[test]
 fn storage_keeps_its_names_in_json() {
     for (tier, name) in [

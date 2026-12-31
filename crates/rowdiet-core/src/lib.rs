@@ -26,7 +26,6 @@ mod catalog;
 mod extract;
 mod extract_pgq;
 mod fold;
-#[cfg(feature = "fs")]
 pub mod fs;
 mod layout;
 pub mod render;

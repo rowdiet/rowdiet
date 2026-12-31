@@ -15,8 +15,8 @@ const PAGE_HEADER: u64 = 24;
 const LINE_POINTER: u64 = 4;
 
 /// pg_type.typalign storage alignment class — the boundary a value's first byte must sit on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize), serde(rename_all = "lowercase"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Align {
     /// `c`: byte-aligned — never causes padding.
     Char,
@@ -41,8 +41,8 @@ impl Align {
 }
 
 /// A column's storage class — the only fact about a column the layout math consumes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize), serde(rename_all = "snake_case"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ColumnKind {
     /// Fixed-width type: always `len` bytes on disk.
     #[non_exhaustive]
@@ -357,8 +357,8 @@ pub fn null_thoff(natts: usize) -> u64 {
 }
 
 /// How solid the numbers of a table are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize), serde(rename_all = "snake_case"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Tier {
     /// Only fixed-width columns: every row without NULLs has exactly this layout.
     Exact,
