@@ -42,7 +42,9 @@ impl TempDir {
         let dir = std::env::temp_dir().join(format!("rowdiet-cli-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for (name, content) in files {
-            std::fs::write(dir.join(name), content).unwrap();
+            let file = dir.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
         }
         Self(dir)
     }
@@ -67,6 +69,7 @@ wasteful/V1__init.sql:1: account wastes about 12 bytes per row
 Postgres pads columns to align them, so their order changes the size of the rows (https://rowdiet.dev). Reordering is free until the migration has run in production.
 To keep an order, add a comment to the statement: -- rowdiet:ignore <reason>
 If these migrations have run in production already, leave them out: --after 1
+To let rowdiet make the edits: --fix --after N, where N is the newest version that has run in production. If there is none, name all files that have not run, and no others: --fix sees only these.
 "
     );
 }
@@ -108,7 +111,7 @@ fn a_failed_run_names_the_start_that_leaves_everything_out() {
     for args in [&[][..], &["--after", "1"], &["--format", "github"]] {
         let out = bin().arg(&versions.0).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(1));
-        assert!(stdout(&out).ends_with(&format!("{hint} 2_10\n")), "{}", stdout(&out));
+        assert!(stdout(&out).contains(&format!("{hint} 2_10\n")), "{}", stdout(&out));
     }
     let none = TempDir::new("no-hint", &[("schema.sql", sql)]);
     let out = bin().arg(&none.0).output().unwrap();
@@ -143,6 +146,7 @@ CREATE TABLE t (a boolean, b bigint, c char(3), d bigint);";
                 "added": false,
                 "bytes_per_row": 8.0,
                 "fix": "move c above b",
+                "edit": { "byte_start": 105, "byte_end": 124, "text": "c char(3), b bigint" },
                 "order": ["a", "c", "b", "d"],
             }],
             "checked": { "migrations": 1, "tables": 2, "columns": 0 },
@@ -511,6 +515,288 @@ fn folders_and_files_make_one_sequence() {
     assert_eq!(stdout(&run("2")), "ok: no columns to check in 1 migration after 2\n");
 }
 
+mod fix {
+    use super::*;
+
+    const WASTEFUL: &str = "CREATE TABLE t (\n  a boolean, -- é\n  b bigint, -- b\n  c boolean,\n  d bigint\n);\n";
+    const FIXED: &str = "CREATE TABLE t (\n  a boolean, -- é\n  c boolean,\n  b bigint, -- b\n  d bigint\n);\n";
+    const POSITIONS: &str = "Code in other places that uses these columns by position (INSERT without column names, \
+                             SELECT *) needs the new order.\n";
+    const OK: &str = "ok: 1 new table in 1 migration\n";
+
+    /// Exit code, stdout and stderr of `rowdiet --fix` in the folder.
+    fn run(folder: &TempDir, args: &[&str]) -> (i32, String, String) {
+        let out = bin()
+            .current_dir(&folder.0)
+            .arg("--fix")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+        (out.status.code().unwrap(), text(&out.stdout), text(&out.stderr))
+    }
+
+    fn read(folder: &TempDir, name: &str) -> String {
+        std::fs::read_to_string(folder.0.join(name)).unwrap()
+    }
+
+    #[test]
+    fn makes_each_edit_once() {
+        let table = |sql: &str, name: &str| sql.replace(" t ", &format!(" {name} "));
+        let two = |columns: &str, sql: &str| format!("ALTER TABLE t {columns};\n{}", table(sql, "v"));
+        let [second, third] = [
+            table(WASTEFUL, "u"),
+            two("ADD e int, ADD f bigint, ADD g int", WASTEFUL),
+        ];
+        let files = [("V1.sql", WASTEFUL), ("V2.sql", &second), ("V3.sql", &third)];
+        let folder = TempDir::new("fix", &files);
+        let fixed = "fixed ./V2.sql:1: move c above b\n\
+                     fixed ./V3.sql:1: move g above f\n\
+                     fixed ./V3.sql:2: move c above b\n";
+        let ok = "ok: 2 new tables and 3 added columns in 2 migrations after 1\n";
+        let [second, third] = [table(FIXED, "u"), two("ADD e int, ADD g int, ADD f bigint", FIXED)];
+        for messages in [format!("{fixed}{POSITIONS}"), String::new()] {
+            assert_eq!(run(&folder, &[".", "--after", "1"]), (0, ok.to_string(), messages));
+            assert_eq!(files.map(|(name, _)| read(&folder, name)), [WASTEFUL, &second, &third]);
+        }
+    }
+
+    #[test]
+    fn reports_what_is_left() {
+        let insert = "INSERT INTO u VALUES (true, 1, true, 2);\n";
+        let by_hand = WASTEFUL.replace(" t ", " u ") + insert;
+        // It goes on behind a finding without an edit.
+        let folder = TempDir::new("fix-left", &[("V1.sql", &by_hand), ("V2.sql", WASTEFUL)]);
+        for (fixed, format) in [(true, "text"), (false, "github")] {
+            let (code, report, messages) = run(&folder, &["V1.sql", "V2.sql", "--format", format]);
+            assert_eq!(code, 1);
+            assert!(!report.contains("V2.sql"), "{report}");
+            assert!(
+                report.contains("then check what uses the columns by position: the INSERT at line 7"),
+                "{report}"
+            );
+            let hint = "\nWhat is left needs an edit by hand: something uses the columns by position, a comment, a comma \
+                        or a second column of the same name is in the way, several statements add them, or they stand \
+                        in a DO block, in a CREATE SCHEMA or in a file that is not UTF-8.\n";
+            assert!(report.ends_with(hint), "{report}");
+            assert_eq!(
+                messages.starts_with("fixed V2.sql:1: move c above b\n"),
+                fixed,
+                "{messages}"
+            );
+        }
+        assert_eq!(read(&folder, "V1.sql"), by_hand);
+        let check = bin().arg(folder.0.join("V1.sql")).output().unwrap();
+        assert!(
+            stdout(&check).ends_with("leave them out: --after 1\n"),
+            "{}",
+            stdout(&check)
+        );
+    }
+
+    #[test]
+    fn takes_only_what_has_not_run() {
+        let folder = TempDir::new("fix-guard", &[("V1.sql", WASTEFUL)]);
+        let after = "rowdiet: --fix on a folder needs --after N, where N is the newest version that has run in \
+                     production. If there is none, name all files that have not run, and no others: --fix sees only \
+                     these.\n";
+        let stdin = "rowdiet: --fix changes files, so it cannot take stdin or a pipe\n";
+        for (args, message) in [
+            (&["."][..], after),
+            (&["V1.sql", "."], after),
+            (&["V1.sql", "-"], stdin),
+            #[cfg(unix)]
+            (&["V1.sql", "/dev/stdin"], stdin),
+        ] {
+            assert_eq!(run(&folder, args), (2, String::new(), message.to_string()));
+        }
+        let (code, _, message) = run(&folder, &["V1.sql", "V2.sql"]);
+        assert!(code == 2 && message.starts_with("rowdiet: V2.sql: "), "{message}");
+        assert_eq!(read(&folder, "V1.sql"), WASTEFUL);
+        for (args, ok) in [
+            (&["V1.sql"][..], OK),
+            (&[".", "--after", "0"], "ok: 1 new table in 1 migration after 0\n"),
+        ] {
+            std::fs::write(folder.0.join("V1.sql"), WASTEFUL).unwrap();
+            let (code, report, _) = run(&folder, args);
+            assert_eq!((code, report.as_str()), (0, ok));
+            assert_eq!(read(&folder, "V1.sql"), FIXED);
+        }
+    }
+
+    #[test]
+    fn says_what_it_needs() {
+        let check = |args: &[&str], stdin: &str| {
+            let folder = TempDir::new("fix-hint", &[("db/V1.sql", WASTEFUL), ("plain/t.sql", WASTEFUL)]);
+            let mut run = bin()
+                .current_dir(&folder.0)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            run.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+            let out = run.wait_with_output().unwrap();
+            stdout(&out)
+                .split_once("To let rowdiet make the edits")
+                .map_or(String::new(), |(_, hint)| hint.to_string())
+        };
+        let file = ", if nothing in this file has run in production: --fix\n";
+        let after = ": --fix --after N, where N is the newest version that has run in production. If there is none, name \
+                     all files that have not run, and no others: --fix sees only these.\n";
+        for (args, hint) in [
+            (&["db/V1.sql"][..], file),
+            (&["db/V1.sql", "--after", "0"], file),
+            (&["db"], after),
+            // A check can begin at a version that is older than production.
+            (&["db", "--after", "0"], after),
+            (&["plain"], after),
+            // So does `db/*.sql`, which a shell turns into the names of all files.
+            (&["db/V1.sql", "plain/t.sql"], after),
+        ] {
+            assert_eq!(check(args, ""), hint, "{args:?}");
+        }
+        assert_eq!(check(&["-"], WASTEFUL), "");
+        #[cfg(unix)]
+        assert_eq!(check(&["/dev/stdin"], WASTEFUL), "");
+    }
+
+    /// Each of these drops asks for another edit of the new table.
+    #[test]
+    fn goes_on_until_nothing_is_left() {
+        let table = "CREATE TABLE t (\n  a boolean,\n  b bigint,\n  c text,\n  d bigint,\n  e bigint,\n  f bigint,\n  \
+                     g bigint,\n  h int\n);\n";
+        let drops = ["f", "b", "d", "e", "a"].map(|column| format!("ALTER TABLE t DROP COLUMN {column};\n"));
+        let names = ["V2.sql", "V3.sql", "V4.sql", "V5.sql", "V6.sql"];
+        let later = names.into_iter().zip(drops.iter().map(String::as_str));
+        let files: Vec<(&str, &str)> = [("V1.sql", table)].into_iter().chain(later).collect();
+        let folder = TempDir::new("fix-again", &files);
+        let (code, report, messages) = run(&folder, &[".", "--after", "0"]);
+        assert_eq!(
+            (code, report.as_str()),
+            (0, "ok: 1 new table in 6 migrations after 0\n")
+        );
+        assert_eq!(messages.matches("fixed ./V1.sql:1: ").count(), 6, "{messages}");
+        assert_eq!(messages.matches(POSITIONS).count(), 1, "{messages}");
+    }
+
+    #[test]
+    fn leaves_every_file_alone_when_one_cannot_change() {
+        let fine = FIXED.replace(" t ", " v ");
+        let last = WASTEFUL.replace(" t ", " u ");
+        let folder = TempDir::new(
+            "fix-error",
+            &[("V1.sql", WASTEFUL), ("V2.sql", &last), ("V3.sql", &fine)],
+        );
+        let set_readonly = |name: &str, readonly: bool| {
+            let file = folder.0.join(name);
+            let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+            permissions.set_readonly(readonly);
+            std::fs::set_permissions(&file, permissions).unwrap();
+            // The administrator can write to such a file.
+            std::fs::OpenOptions::new().write(true).open(&file).is_err()
+        };
+        let args = ["V1.sql", "V2.sql", "V3.sql"];
+        if set_readonly("V2.sql", true) {
+            let (code, report, message) = run(&folder, &args);
+            assert_eq!((code, report.as_str()), (2, ""));
+            assert!(message.starts_with("rowdiet: V2.sql: "), "{message}");
+            assert!(message.ends_with(", so --fix has written nothing\n"), "{message}");
+            assert_eq!([read(&folder, "V1.sql"), read(&folder, "V2.sql")], [WASTEFUL, &last]);
+        }
+        // A file that needs no edit can be read-only.
+        set_readonly("V2.sql", false);
+        set_readonly("V3.sql", true);
+        assert_eq!(run(&folder, &args).0, 0);
+        assert_eq!(read(&folder, "V1.sql"), FIXED);
+    }
+
+    /// The second file is larger than the shell allows.
+    #[cfg(unix)]
+    #[test]
+    fn names_the_files_to_look_at_after_an_error() {
+        let large = WASTEFUL.to_string() + &"-- x\n".repeat(1000);
+        let folder = TempDir::new(
+            "fix-torn",
+            &[("V1.sql", WASTEFUL), ("V2.sql", &large), ("V3.sql", WASTEFUL)],
+        );
+        let out = plain(Command::new("sh"))
+            .current_dir(&folder.0)
+            .args([
+                "-c",
+                "trap '' XFSZ; ulimit -f 1; exec \"$0\" --fix V1.sql V2.sql V3.sql",
+            ])
+            .arg(env!("CARGO_BIN_EXE_rowdiet"))
+            .output()
+            .unwrap();
+        assert_eq!((out.status.code(), stdout(&out)), (Some(2), ""));
+        let message = String::from_utf8(out.stderr).unwrap();
+        assert!(message.starts_with("rowdiet: V2.sql: "), "{message}");
+        assert!(
+            message.ends_with(". Check what --fix has changed: V1.sql, V2.sql\n"),
+            "{message}"
+        );
+        assert_eq!([read(&folder, "V1.sql"), read(&folder, "V3.sql")], [FIXED, WASTEFUL]);
+        // And none is left empty.
+        assert_eq!(read(&folder, "V2.sql").len(), large.len());
+    }
+
+    #[test]
+    fn leaves_a_file_that_is_no_utf8() {
+        let latin1: Vec<u8> = WASTEFUL.chars().map(|c| c as u8).collect();
+        let folder = TempDir::new("fix-latin1", &[("V1.sql", WASTEFUL), ("V2.sql", "")]);
+        std::fs::write(folder.0.join("V2.sql"), &latin1).unwrap();
+        let (code, report, _) = run(&folder, &["V1.sql", "V2.sql"]);
+        assert_eq!(code, 1);
+        assert!(report.contains("or in a file that is not UTF-8"), "{report}");
+        assert_eq!(read(&folder, "V1.sql"), FIXED);
+        assert_eq!(std::fs::read(folder.0.join("V2.sql")).unwrap(), latin1);
+    }
+
+    #[test]
+    fn makes_all_edits_when_nobody_reads_its_messages() {
+        // More tables than passes.
+        let tables = |table: &str| -> String { (0..101).map(|n| table.replace(" t ", &format!(" t{n} "))).collect() };
+        let folder = TempDir::new("fix-pipe", &[("V1.sql", &tables(WASTEFUL))]);
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let status = bin()
+            .current_dir(&folder.0)
+            .args(["--fix", "V1.sql"])
+            .stdout(Stdio::null())
+            .stderr(writer)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(read(&folder, "V1.sql"), tables(FIXED));
+    }
+
+    /// The annotations name the files from the root of the checkout, which can be another folder.
+    #[test]
+    fn finds_its_files_in_a_workflow() {
+        let folder = TempDir::new("fix-github", &[("db/V1.sql", WASTEFUL)]);
+        let out = bin()
+            .current_dir(folder.0.join("db"))
+            .env("GITHUB_WORKSPACE", &folder.0)
+            .args(["V1.sql", "--fix", "--format", "github"])
+            .output()
+            .unwrap();
+        assert_eq!((out.status.code(), stdout(&out)), (Some(0), OK));
+        assert_eq!(read(&folder, "db/V1.sql"), FIXED);
+    }
+
+    #[test]
+    fn keeps_json_apart_from_its_messages() {
+        let folder = TempDir::new("fix-json", &[("V1.sql", WASTEFUL)]);
+        let (code, report, messages) = run(&folder, &["V1.sql", "--format", "json"]);
+        assert_eq!(code, 0);
+        let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(report["analysis"]["findings"], serde_json::json!([]));
+        assert_eq!(messages, format!("fixed V1.sql:1: move c above b\n{POSITIONS}"));
+    }
+}
+
 /// Names in the migrations come from the pull request, and the runner takes commands from the log.
 mod hostile_names {
     use super::*;
@@ -584,6 +870,19 @@ mod hostile_names {
         assert_eq!(out.status.code(), Some(2));
         assert!(message.starts_with("error: unexpected argument '--no\n"), "{message}");
         assert_eq!(workflow_commands(&message), [""; 0], "{message}");
+    }
+
+    #[test]
+    fn stay_on_the_line_of_an_edit() {
+        let sql = "CREATE TABLE t (a boolean, b bigint, \"\n::error::c\" boolean, d bigint);";
+        let folder = TempDir::new("hostile-fix", &[("V1\n::error::.sql", sql)]);
+        let out = bin().arg(&folder.0).args(["--fix", "--after", "0"]).output().unwrap();
+        let message = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            message.contains(r#"V1\n::error::.sql:1: move "\n::error::c" above b"#),
+            "{message}"
+        );
+        assert_eq!(workflow_commands(&message), [""; 0]);
     }
 
     #[test]

@@ -25,6 +25,7 @@
 mod catalog;
 mod extract;
 mod extract_pgq;
+mod fix;
 mod fold;
 pub mod fs;
 mod layout;
@@ -36,6 +37,7 @@ mod split;
 mod version;
 
 pub use catalog::parse_assume_spec;
+pub use fix::Edit;
 pub use fold::{Note, NoteKind, Origin};
 pub use layout::{Align, ColumnKind, Tier};
 pub use report::{Analysis, Checked, ColumnReport, Finding, OrderStats, TableReport};
@@ -143,8 +145,12 @@ pub fn analyze_sources(sources: &[SqlSource], config: &Config) -> Result<Analysi
 const DDL: [&str; 3] = ["create", "alter", "drop"];
 
 fn replay(folder: &mut fold::Folder, uses: &mut Uses, number: usize, source: &SqlSource) {
+    // The bytes of a file that is no UTF-8 are not those of the source.
+    let is_text = !source.sql.contains(char::REPLACEMENT_CHARACTER);
     for statement in split::split(&source.sql) {
         uses.read(&statement.text, (number, statement.line));
+        let bytes = statement.start..statement.start + statement.text.len();
+        folder.statement = (is_text && has_one_list(&statement.text)).then_some((number, bytes));
         let origin = Origin {
             source: source.name.clone(),
             line: statement.line,
@@ -162,6 +168,15 @@ fn replay(folder: &mut fold::Folder, uses: &mut Uses, number: usize, source: &Sq
             Err(error) => folder.skipped(&origin, &error, extract::sniff(&statement.text), statement.ignored),
         }
     }
+}
+
+/// Whether all columns in a statement are in one list. A DO block has whole statements in a text, and a CREATE SCHEMA
+/// can have any number of tables.
+fn has_one_list(text: &str) -> bool {
+    let creates_schema = split::words(text)
+        .nth(1)
+        .is_some_and(|word| extract::is(word, &["schema"]));
+    !creates_schema && !is_do_statement(text)
 }
 
 fn is_do_statement(text: &str) -> bool {

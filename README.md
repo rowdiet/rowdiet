@@ -31,6 +31,7 @@ db/migration/V3__account_limits.sql:1: the columns added to account waste about 
 Postgres pads columns to align them, so their order changes the size of the rows (https://rowdiet.dev). Reordering is free until the migration has run in production.
 To keep an order, add a comment to the statement: -- rowdiet:ignore <reason>
 If these migrations have run in production already, leave them out: --after 3
+To let rowdiet make the edits: --fix --after N, where N is the newest version that has run in production. If there is none, name all files that have not run, and no others: --fix sees only these.
 ```
 
 Try it in your browser at [rowdiet.dev](https://rowdiet.dev). The page runs the same engine as
@@ -76,6 +77,29 @@ In GitHub Actions the findings appear next to the migration in the pull request:
 ```
 
 GitHub shows the first ten of them there, and the log has all.
+
+### Let rowdiet move the columns
+
+```
+$ rowdiet db/migration --after 140 --fix
+fixed db/migration/V141__create_payment.sql:1: move disputed above amount
+Code in other places that uses these columns by position (INSERT without column names, SELECT *) needs the new order.
+ok: 1 new table in 1 migration after 140
+```
+
+`--fix` makes the edits in your files. It changes only the order of the columns. A comment beside a column or
+directly above it moves along.
+
+A migration that has run must not change. So give `--after` the newest version that has run in production, even if
+your daily check starts at an older one. If there is no such version, name all files that have not run, and no others.
+rowdiet sees only these files, so it can miss SQL in the others that uses the columns by position.
+
+Some edits are left to you, and the report still names them. SQL in your files can use the columns by position, a
+comment or a comma can be in the way, or several statements or a `DO` block can add the columns.
+
+If your tool keeps checksums of the files, renew them after the edit, for example with `atlas migrate hash`. Flyway
+keeps them in the database. Run `flyway repair` where the migration has run already, such as on a laptop or on staging.
+The table there keeps its old order.
 
 ### Write columns in a good order
 
@@ -135,7 +159,8 @@ length keep their order among themselves, because the best one depends on the da
 rowdiet stays quiet.
 
 Some SQL uses columns by position, for example `INSERT INTO t VALUES (…)`, or a function with `SELECT *`. If your
-files have such SQL for these columns, the fix [names the places][positions], so that you can check them.
+files have such SQL for these columns, the fix [names the places][positions], so that you can check them. `--fix`
+leaves this edit to you.
 
 The [design notes][design] have the proof and the measurements.
 
@@ -175,7 +200,7 @@ Like the command, `rowdiet-core` needs a C compiler and libclang. For WebAssembl
   tool writes it in another way, pass only the files that run forward.
 - rowdiet does not follow `SET search_path`. A table without a schema counts as one in `public`.
 - rowdiet does not see what a function changes when a migration calls it.
-- All changesets of a Liquibase file count as one migration.
+- All changesets of a Liquibase file count as one migration. So `--fix` edits them all, also those that have run.
 - rowdiet does not follow a link to a folder, unless you name the link itself.
 - A dump such as `structure.sql` has no versions. Each run checks all of its tables, the old ones too.
 

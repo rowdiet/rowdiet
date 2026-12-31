@@ -19,7 +19,7 @@ series  →  split  →  extract  →  fold  →  layout  →  report  →  rend
 - `fold.rs` replays the operations over a model of the schema, and collects what each new file adds.
   `positional.rs` finds the SQL that uses these columns by position.
 - `layout.rs` places columns in a row and finds a better order.
-- `report.rs` puts the better orders into words.
+- `report.rs` puts the better orders into words, and `fix.rs` into changes of the files.
 - `render.rs` prints the result, as text or as GitHub workflow commands. The CLI and the wasm module, and
   whatever wraps them, show the same words because the core writes them. They only say how their setting for
   the start is spelled.
@@ -166,6 +166,76 @@ middle of the row. In exchange a reader can check each edit by hand.
 
 **The bar is 3 bytes.** Of 4,460 tables in the migrations of open-source projects, 21 would save more than
 1.5 and less than 3 bytes. Any bar in that range gives nearly the same result, so there is no option for it.
+
+### The edit in the file
+
+`--fix` makes exactly the edit that the words describe. It works on the text of the statement, because a syntax
+tree has no lines and no comments.
+
+- **What moves.** The lines of a column move, with the comment beside it and the comment lines directly above it.
+  When columns share a line or stand behind their comma, only their definitions move. Constraints and the other
+  commands of an `ALTER TABLE` keep their order.
+- **What stays.** Each comma and each line end stays in its place, and so does the semicolon, because the last column
+  can have others than the rest. Blank lines stay too, as long as something is left of the group between them. When
+  nothing is left, the one above the group goes along, or for the first group the one below it.
+- **The check.** The new statement has to parse, to have the old definitions in the wanted order, and to follow the
+  rules for comments below. If it does not, there is no edit. The check takes the rest of the statement as it stands.
+  So when a generated column gives a statement two findings, one on each side, it gets one edit at a time.
+
+A finding also has no edit in these cases:
+
+- The columns stand in several statements, in a `DO` block or in a `CREATE SCHEMA`.
+- SQL in the files uses the columns [by position](#uses-by-position).
+- The file is not UTF-8, or it has the character U+FFFD, which stands for broken ones.
+- A statement adds two columns of the same name. With `IF NOT EXISTS` Postgres takes the first one, so their order
+  decides the type.
+- A comma has a line of its own.
+- A comment is in the way.
+
+rowdiet looks at the place of a comment and does not read its words. Each place has its own rule:
+
+- **Beside a column or inside its definition** it is about this column and moves with it.
+- **Behind the end of the statement** it can be about all of it, or a mark for a tool. For example, Drizzle cuts a file
+  at each `--> statement-breakpoint`. So no comment comes into the statement from there. None goes there either,
+  because goose and sql-migrate do not see a semicolon that has a block comment behind it.
+- **Right above a column** it can be about the whole group, up to the next comment or blank line. No other column comes
+  into this group. Only a column that moves can leave it, for a place below no comment. A constraint behind the last
+  column can come below another comment.
+- **On another line between the columns** it can be about the column above it, or about all that follow. Such a comment
+  has a blank line below it, or more or other space in front than the next column, or it stands right below a comment
+  beside a column. Then the statement has no edit, and no edit makes such a place.
+- **Right below the last column or constraint** it shows that all comments of the statement can stand below their
+  columns. Then there is no edit. Below the semicolon a comment belongs to the next statement, unless it is indented.
+  One with a blank line above it stays there.
+- **On the lines of columns that share one or stand behind their comma** it can belong to any of them, and so can one
+  right above such a line. Then no edit moves these columns.
+- **Above the statement, or behind the name of the table,** it is about the whole table and stays there.
+
+The place does not tell everything. Comments that stand below their columns look like comments above the next ones when
+a constraint follows the last one. A comment such as `-- see above` can have another column above it after an edit, and
+the two marks around a region, such as `-- noqa: disable=all` and `-- noqa: enable=all`, can change places.
+
+After the edits `--fix` checks again and goes on until no edit is left, at most 100 times. A statement can have a second
+edit, and a later file that changes the table can ask for another order after the first one. `--fix` writes at the end,
+and only if each file that has to change is writable and still has the bytes that were checked. A folder needs
+`--after`, because without it nothing says which files have run.
+
+In the JSON output, `byte_start` and `byte_end` of an `edit` count the bytes of the UTF-8 text. JavaScript and Java
+count in UTF-16, so there the edit belongs to the bytes of the file. A byte order mark counts too, and `TextDecoder` in
+JavaScript drops it by default. The edits of a file can be made in any order, because each one replaces a text by
+another of the same length. A program that makes them itself also has to check the files again after the edits,
+because a finding without an `edit` can have one then. Before it writes, it has to make sure that nobody has changed
+the files.
+
+The order also decides some names and values. Postgres numbers the constraints that would have the same name, for
+example two `CHECK`s without a name that use several columns (`t_check`, then `t_check1`), and defaults that share a
+sequence take their numbers in the order of the columns. An edit that moves such columns past each other swaps the names
+or the numbers. No edit in our measurements does that up to Postgres 17. Postgres 18 also names each `NOT NULL`, and
+there one edit swaps two names.
+
+In the 82 sets of migrations that we measured, `--fix` settles 1,427 of 1,542 findings. SQL in the files uses the
+columns of 47 others by position, 25 more span several statements, and in 43 a comment is in the way. In 3 cases the
+first edit asked for a second one.
 
 ## What fails and what warns
 

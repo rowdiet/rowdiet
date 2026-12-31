@@ -187,6 +187,14 @@ pub struct Reorder {
     pub saved: u64,
 }
 
+impl Reorder {
+    /// The column that a move goes next to: the one that it names, or the last one that stays.
+    pub fn beside(&self, step: &Move) -> usize {
+        step.above
+            .unwrap_or_else(|| self.order[self.order.len() - step.columns.len() - 1])
+    }
+}
+
 /// Neighbouring columns that move to one place.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Move {

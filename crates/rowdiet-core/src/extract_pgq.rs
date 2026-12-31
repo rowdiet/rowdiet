@@ -144,6 +144,7 @@ fn map_column(cd: &pb::ColumnDef) -> Option<RawColumn> {
         })
     };
     Some(RawColumn {
+        at: usize::try_from(cd.location).unwrap_or_default(),
         display: spelled(&cd.colname),
         key: cd.colname.clone(),
         not_null: SERIALS.contains(&type_ref.display.as_str())
