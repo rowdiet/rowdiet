@@ -505,7 +505,7 @@ impl Folder {
     }
 
     fn create_table(&mut self, create: CreateTable, origin: &Origin, ignored: bool) {
-        let CreateTable { name, columns, .. } = create;
+        let name = create.name;
         if create.temporary || name.key.starts_with("pg_temp.") {
             let detail = format!("table {} is temporary, so its columns do not count", name.display);
             self.note(origin, NoteKind::TempTableSkipped, detail);
@@ -536,82 +536,45 @@ impl Folder {
         }
         if create.incomplete_columns {
             let detail = format!(
-                "table {}: INHERITS, OF or a second LIKE gives it columns that are unknown",
+                "table {}: INHERITS, OF, or a LIKE next to other columns gives it columns that are unknown",
                 name.display
             );
             self.note(origin, NoteKind::IncompleteColumns, detail);
         }
-        // A new partition has its parent's live columns, and no slots for the dropped ones (children
-        // cannot add columns). Inherit them when the parent is in the set.
-        let mut incomplete = create.incomplete_columns;
-        let mut inherited: Vec<FoldedColumn> = Vec::new();
-        if let Some(parent) = &create.partition_of {
-            match self.tables.get(parent.table_key()) {
-                Some(parent_table) => {
-                    inherited.clone_from(&parent_table.columns);
-                    incomplete = incomplete || parent_table.incomplete;
-                }
-                None => {
-                    let detail = format!(
-                        "table {}: its columns are unknown, because no migration creates its parent {}",
-                        name.display, parent.display
-                    );
-                    self.note(origin, NoteKind::IncompleteColumns, detail);
-                    incomplete = true;
-                }
-            }
-        } else if let Some(source) = &create.like_source {
-            // Plain `(LIKE source)` reproduces the source's column names, types, and NOT-NULL, so
-            // the copy's physical layout is the source's — expand it when the source is a known
-            // table and nothing was declared alongside the LIKE. A LIKE mixed with explicit
-            // columns loses its positional order across backends, so it stays incomplete.
-            if columns.is_empty() {
-                match self
-                    .tables
-                    .get(source.table_key())
-                    .filter(|_| !self.is_temporary(source))
-                {
-                    Some(src) => {
-                        inherited.clone_from(&src.columns);
-                        incomplete = incomplete || src.incomplete;
-                    }
-                    None => {
-                        let detail = format!(
-                            "table {}: its columns are unknown, because no migration creates {}",
-                            name.display, source.display
-                        );
-                        self.note(origin, NoteKind::IncompleteColumns, detail);
-                        incomplete = true;
-                    }
-                }
-            } else {
-                let detail = format!(
-                    "table {}: the place of the columns from LIKE {} is unknown",
-                    name.display, source.display
-                );
-                self.note(origin, NoteKind::IncompleteColumns, detail);
-                incomplete = true;
-            }
-        }
-        let copied = inherited.len();
         let mut table = FoldedTable {
             display: name.display,
             key: key.clone(),
             origin: origin.clone(),
             unread: Vec::new(),
             ignored,
-            incomplete,
+            incomplete: create.incomplete_columns,
             columns: Vec::new(),
             dropped_count: 0,
             id: self.new_id(),
             stage: Stage::Created,
         };
-        for mut column in inherited {
-            column.added_by = None;
-            table.push(column);
+        if let Some(source) = &create.copy_of {
+            let known = self.tables.get(source.table_key());
+            if let Some(known) = known.filter(|_| !self.is_temporary(source)) {
+                // The live columns, without slots for the dropped ones.
+                for column in &known.columns {
+                    table.push(FoldedColumn {
+                        added_by: None,
+                        ..column.clone()
+                    });
+                }
+                table.incomplete |= known.incomplete;
+            } else {
+                let detail = format!(
+                    "table {}: its columns are unknown, because no migration creates {}",
+                    table.display, source.display
+                );
+                self.note(origin, NoteKind::IncompleteColumns, detail);
+                table.incomplete = true;
+            }
         }
-        let mut seen: std::collections::HashSet<String> = table.columns.iter().map(|c| c.key.clone()).collect();
-        for raw in columns {
+        let mut seen = BTreeSet::new();
+        for raw in create.columns {
             let column = self.resolve_column(raw, origin);
             // Postgres rejects the whole statement over a repeated name, so a layout modeled
             // from it describes no applyable table: keep the first occurrence and say so.
@@ -629,8 +592,8 @@ impl Folder {
         }
         if table.incomplete {
             table.stage = Stage::Settled;
-        } else if self.judging {
-            for column in &mut table.columns[copied..] {
+        } else if self.judging && create.copy_of.is_none() {
+            for column in &mut table.columns {
                 column.added_by = Some(origin.clone());
             }
         }

@@ -110,17 +110,12 @@ pub struct CreateTable {
     pub if_not_exists: bool,
     /// `CREATE TABLE AS SELECT`, whose columns are unknown.
     pub is_ctas: bool,
-    /// INHERITS / typed table — declared columns are not the whole story. LIKE is carried
-    /// separately in `like_source`, since a same-run source can be expanded.
+    /// It has other columns too, from INHERITS, from OF, or from a LIKE next to them.
     pub incomplete_columns: bool,
     /// CREATE TEMPORARY TABLE — session-lived, excluded from analysis.
     pub temporary: bool,
-    /// `PARTITION OF parent`: the child's physical layout is the parent's, verbatim.
-    pub partition_of: Option<RawName>,
-    /// `(LIKE source)`: plain LIKE copies the source's columns verbatim, so when the source
-    /// is a known table and no columns were declared alongside it, the fold expands to its
-    /// layout instead of leaving the copy incomplete.
-    pub like_source: Option<RawName>,
+    /// The table that gives it all of its columns: the parent of a partition, or the one behind a LIKE.
+    pub copy_of: Option<RawName>,
 }
 
 impl DdlOp {

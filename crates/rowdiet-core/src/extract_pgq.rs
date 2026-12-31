@@ -74,40 +74,37 @@ fn tables_of(schema: &pb::CreateSchemaStmt) -> Vec<DdlOp> {
 
 fn map_create_table(cs: &pb::CreateStmt) -> Option<DdlOp> {
     let relation = cs.relation.as_ref()?;
-    // The grammar puts the parent of a partition where INHERITS has its tables.
-    let is_partition = cs.partbound.is_some();
-    let parent = cs.inh_relations.iter().find_map(|n| match n.node.as_ref()? {
+    let parents = cs.inh_relations.iter().filter_map(|n| match n.node.as_ref()? {
         NodeEnum::RangeVar(rv) => Some(rangevar_name(rv)),
         _ => None,
     });
-    let mut incomplete_columns = cs.of_typename.is_some() || (parent.is_some() && !is_partition);
+    // The grammar puts the parent of a partition where INHERITS has its tables.
+    let is_partition = cs.partbound.is_some();
+    let inherits = !is_partition && !cs.inh_relations.is_empty();
+    let mut copied: Vec<RawName> = parents.filter(|_| is_partition).collect();
     let mut columns = Vec::new();
     let mut pk_columns: Vec<String> = Vec::new();
-    let mut like_source = None;
     for elt in cs.table_elts.iter().chain(cs.constraints.iter()) {
         match elt.node.as_ref() {
             // Without a type it only sets options for a column of the parent, or of the type behind `OF`.
             Some(NodeEnum::ColumnDef(cd)) => columns.extend(map_column(cd)),
             Some(NodeEnum::Constraint(c)) => pk_columns.extend(pk_keys(c)),
-            Some(NodeEnum::TableLikeClause(tlc)) => {
-                incomplete_columns |= like_source.is_some();
-                like_source = tlc.relation.as_ref().map(rangevar_name);
-            }
+            Some(NodeEnum::TableLikeClause(tlc)) => copied.extend(tlc.relation.as_ref().map(rangevar_name)),
             _ => {}
         }
     }
     for column in &mut columns {
         column.not_null |= pk_columns.contains(&column.key);
     }
+    let whole = copied.len() == 1 && columns.is_empty();
     Some(DdlOp::CreateTable(CreateTable {
         name: rangevar_name(relation),
         columns,
         if_not_exists: cs.if_not_exists,
         is_ctas: false,
-        incomplete_columns,
+        incomplete_columns: inherits || cs.of_typename.is_some() || (!copied.is_empty() && !whole),
         temporary: is_temporary(relation),
-        partition_of: parent.filter(|_| is_partition),
-        like_source,
+        copy_of: copied.pop().filter(|_| whole),
     }))
 }
 
@@ -121,8 +118,7 @@ fn map_ctas(ctas: &pb::CreateTableAsStmt) -> Option<DdlOp> {
             is_ctas: true,
             incomplete_columns: false,
             temporary: is_temporary(relation),
-            partition_of: None,
-            like_source: None,
+            copy_of: None,
         })
     })
 }

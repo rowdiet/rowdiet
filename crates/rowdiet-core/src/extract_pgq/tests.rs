@@ -247,24 +247,42 @@ fn statements_with_less_common_parts() {
     assert_eq!(extract("DO $$ BEGIN NULL; END $$").unwrap(), []);
     let unlogged = create("CREATE UNLOGGED TABLE ul (a int)");
     assert_eq!((unlogged.name.key.as_str(), unlogged.columns.len()), ("ul", 1));
-    // The source name is captured (so the fold can expand it); INCLUDING options are
-    // layout-inert and dropped.
-    let copy = create("CREATE TABLE t2 (LIKE t1 INCLUDING ALL)");
-    assert_eq!(copy.like_source.unwrap().key, "t1");
-    assert!(copy.columns.is_empty());
+    assert!(create("CREATE TABLE snap AS SELECT 1 AS one").is_ctas);
+    assert_eq!(extract("CREATE MATERIALIZED VIEW snap AS SELECT 1 AS one").unwrap(), []);
 }
 
 #[test]
-fn ctas_and_partition_children() {
-    assert!(create("CREATE TABLE snap AS SELECT 1 AS one").is_ctas);
-    assert_eq!(extract("CREATE MATERIALIZED VIEW snap AS SELECT 1 AS one").unwrap(), []);
-    let partition =
-        create("CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')");
-    assert!(!partition.incomplete_columns && !partition.temporary);
-    assert_eq!(partition.partition_of.unwrap().key, "events");
-    let child = create("CREATE TABLE kid () INHERITS (folks)");
-    assert!(child.incomplete_columns && !child.temporary);
-    assert!(child.partition_of.is_none());
+fn columns_from_other_tables() {
+    let copies = |sql: &str| {
+        let table = create(sql);
+        (table.copy_of.map(|name| name.key), table.incomplete_columns)
+    };
+    for (definition, copy) in [
+        ("(LIKE events INCLUDING ALL)", (Some("events"), false)),
+        (
+            "PARTITION OF events FOR VALUES FROM (1) TO (2)",
+            (Some("events"), false),
+        ),
+        (
+            "PARTITION OF events (id WITH OPTIONS NOT NULL) DEFAULT",
+            (Some("events"), false),
+        ),
+        ("(id int)", (None, false)),
+        ("(LIKE events, id int)", (None, true)),
+        ("(id int, LIKE events)", (None, true)),
+        ("(LIKE events, LIKE others)", (None, true)),
+        ("() INHERITS (events)", (None, true)),
+        ("(LIKE events) INHERITS (others)", (Some("events"), true)),
+        ("OF event_type", (None, true)),
+    ] {
+        let (source, incomplete) = copy;
+        let expected = (source.map(str::to_string), incomplete);
+        assert_eq!(
+            copies(&format!("CREATE TABLE t {definition}")),
+            expected,
+            "{definition}"
+        );
+    }
 }
 
 #[test]
