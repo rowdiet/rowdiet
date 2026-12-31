@@ -83,14 +83,16 @@ fn char_semantics() {
 
 #[test]
 fn arrays_including_the_keyword_form() {
-    let a = col_type("int[]");
-    assert_eq!((a.key.as_str(), a.dims), ("int4", 1));
-    let b = col_type("double precision[][]");
-    assert_eq!((b.key.as_str(), b.dims), ("float8", 2));
-    let kw = col_type("integer ARRAY");
-    assert_eq!((kw.key.as_str(), kw.dims), ("int4", 1));
-    let kwb = col_type("text ARRAY[4]");
-    assert_eq!((kwb.key.as_str(), kwb.dims), ("text", 1));
+    for (sql, key, display) in [
+        ("int[]", "int4", "int4[]"),
+        ("double precision[][]", "float8", "float8[][]"),
+        ("integer ARRAY", "int4", "int4[]"),
+        ("text ARRAY[4]", "text", "text[]"),
+    ] {
+        let array = col_type(sql);
+        assert!(array.is_array, "{sql}");
+        assert_eq!((array.key.as_str(), array.display.as_str()), (key, display));
+    }
 }
 
 #[test]

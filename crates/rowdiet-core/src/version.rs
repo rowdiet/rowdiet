@@ -15,7 +15,7 @@ pub struct Version {
 impl Version {
     /// The version in the file name, or in the name of the folder around it when the file has
     /// none (`20240101_init/migration.sql`).
-    pub fn of_path(path: &str) -> Option<Self> {
+    pub(crate) fn of_path(path: &str) -> Option<Self> {
         Self::in_folder(path).1
     }
 
@@ -135,7 +135,7 @@ impl std::fmt::Display for Version {
     }
 }
 
-/// Accepts what [`Version::of_path`] does: `133`, `V133`, or a whole file name.
+/// Accepts `133`, `V133`, or a whole file name.
 impl std::str::FromStr for Version {
     type Err = Error;
 

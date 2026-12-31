@@ -280,7 +280,6 @@ fn map_type(tn: &pb::TypeName) -> TypeRef {
         let numbers: Vec<String> = numbers.iter().map(i32::to_string).collect();
         display += &format!("({})", numbers.join(","));
     }
-    let dims = tn.array_bounds.len();
     TypeRef {
         // The catalog name of the quoted one-byte `"char"` type is literally `char`. The keyword `char` is a
         // `bpchar` here, and the grammar gives it the length 1.
@@ -288,9 +287,9 @@ fn map_type(tn: &pb::TypeName) -> TypeRef {
             Some(&"char") => "pgchar".to_string(),
             name => name.copied().unwrap_or_default().to_string(),
         },
-        display: display + &"[]".repeat(dims),
+        display: display + &"[]".repeat(tn.array_bounds.len()),
         char_len: numbers.first().and_then(|&length| u64::try_from(length).ok()),
-        dims: u8::try_from(dims).unwrap_or(u8::MAX),
+        is_array: !tn.array_bounds.is_empty(),
     }
 }
 

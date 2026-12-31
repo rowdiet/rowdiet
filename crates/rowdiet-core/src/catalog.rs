@@ -20,8 +20,7 @@ const fn text(align: Align) -> ColumnKind {
     ColumnKind::Varlena { align, usual_len: None }
 }
 
-/// A type name as extracted from DDL: normalized lookup key, original display text, character
-/// typmod (varchar(n)/char(n)) and array dimensionality.
+/// A type name as extracted from DDL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeRef {
     /// Normalized lookup key: unquoted names lowercased, qualification stripped to the last
@@ -31,9 +30,8 @@ pub struct TypeRef {
     pub display: String,
     /// The first number in parentheses, which is the length of a `char(n)`.
     pub char_len: Option<u64>,
-    /// `[]` depth as written (0 = scalar); any nonzero value resolves as one array varlena —
-    /// Postgres arrays share a single representation regardless of declared dimensionality.
-    pub dims: u8,
+    /// Postgres stores an array in the same way for any number of `[]`.
+    pub is_array: bool,
 }
 
 /// The resolver for one analysis run. Lookup layers, first hit wins: session-defined types
@@ -91,7 +89,7 @@ impl Catalog {
 
     /// The storage class of a type, or None when nothing describes it.
     pub fn resolve(&self, t: &TypeRef) -> Option<ColumnKind> {
-        if t.dims > 0 {
+        if t.is_array {
             return self.scalar(&t.key, None).map(array_or_range);
         }
         // Postgres names the type of `text[]` `_text`.

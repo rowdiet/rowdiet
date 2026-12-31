@@ -5,7 +5,7 @@ fn t(key: &str) -> TypeRef {
         key: key.into(),
         display: key.into(),
         char_len: None,
-        dims: 0,
+        is_array: false,
     }
 }
 
@@ -16,8 +16,11 @@ fn tn(key: &str, n: u64) -> TypeRef {
     }
 }
 
-fn arr(key: &str, dims: u8) -> TypeRef {
-    TypeRef { dims, ..t(key) }
+fn arr(key: &str) -> TypeRef {
+    TypeRef {
+        is_array: true,
+        ..t(key)
+    }
 }
 
 fn cat() -> Catalog {
@@ -41,9 +44,8 @@ fn only_a_char_has_a_usual_length() {
 
 #[test]
 fn arrays_follow_element_alignment() {
-    assert_eq!(cat().resolve(&arr("int8", 1)), Some(text(Align::Double)));
-    assert_eq!(cat().resolve(&arr("text", 1)), Some(text(Align::Int)));
-    assert_eq!(cat().resolve(&arr("float8", 2)), Some(text(Align::Double)));
+    assert_eq!(cat().resolve(&arr("int8")), Some(text(Align::Double)));
+    assert_eq!(cat().resolve(&arr("text")), Some(text(Align::Int)));
 }
 
 #[test]
@@ -55,7 +57,7 @@ fn a_type_over_an_unknown_one_is_unknown() {
     c.define_domain("money".into(), &t("wat_type"));
     for key in ["wat_type", "_wat_type", "no_subtype", "odd_subtype", "money"] {
         assert_eq!(c.resolve(&t(key)), None, "{key}");
-        assert_eq!(c.resolve(&arr(key, 1)), None, "{key}[]");
+        assert_eq!(c.resolve(&arr(key)), None, "{key}[]");
     }
 }
 
@@ -241,7 +243,7 @@ fn session_types() {
     c.define_range("textrange".into(), Some(&t("text")));
     c.define_domain("code".into(), &tn("bpchar", 3));
     assert_eq!(c.resolve(&t("status")), Some(fixed(4, Align::Int)));
-    assert_eq!(c.resolve(&arr("status", 1)), Some(text(Align::Int)));
+    assert_eq!(c.resolve(&arr("status")), Some(text(Align::Int)));
     assert_eq!(c.resolve(&t("pair")), Some(text(Align::Double)));
     assert_eq!(c.resolve(&t("bigrange")), Some(text(Align::Double)));
     assert_eq!(c.resolve(&t("textrange")), Some(text(Align::Int)));
