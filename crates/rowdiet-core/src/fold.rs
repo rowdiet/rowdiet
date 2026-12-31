@@ -143,6 +143,8 @@ pub struct FoldedTable {
     pub dropped_count: usize,
     /// Counts the tables in creation order; survives a rename.
     id: usize,
+    /// It has a readable CREATE. Without one it holds the columns that the migrations add to it.
+    created: bool,
     stage: Stage,
 }
 
@@ -313,9 +315,6 @@ pub struct Folded {
 #[derive(Debug)]
 pub struct Folder {
     catalog: Catalog,
-    /// Keys of the tables with a readable CREATE, in creation order. `tables` also holds
-    /// stand-ins for those that are only altered.
-    order: Vec<String>,
     tables: BTreeMap<String, FoldedTable>,
     next_id: usize,
     /// The temporary tables of the current migration, which hide others of the same name.
@@ -339,7 +338,6 @@ impl Folder {
     pub fn new(assume: BTreeMap<String, ColumnKind>) -> Self {
         Self {
             catalog: Catalog::new(assume),
-            order: Vec::new(),
             tables: BTreeMap::new(),
             next_id: 0,
             temporary: BTreeSet::new(),
@@ -456,10 +454,12 @@ impl Folder {
     }
 
     /// End the replay.
-    pub fn finish(mut self) -> Folded {
+    pub fn finish(self) -> Folded {
+        let mut tables: Vec<FoldedTable> = self.tables.into_values().filter(|table| table.created).collect();
+        tables.sort_by_key(|table| table.id);
         Folded {
             additions: self.additions,
-            tables: self.order.iter().filter_map(|key| self.tables.remove(key)).collect(),
+            tables,
             notes: self.notes,
             warned: self.warned,
         }
@@ -513,7 +513,7 @@ impl Folder {
             return;
         }
         let key = name.table_key().to_string();
-        let exists = self.tables.contains_key(&key) && self.order.contains(&key);
+        let exists = self.tables.get(&key).is_some_and(|table| table.created);
         if exists && create.if_not_exists {
             return;
         }
@@ -551,6 +551,7 @@ impl Folder {
             columns: Vec::new(),
             dropped_count: 0,
             id: self.new_id(),
+            created: true,
             stage: Stage::Created,
         };
         if let Some(source) = &create.copy_of {
@@ -598,7 +599,6 @@ impl Folder {
             }
         }
         self.make_room(&key);
-        self.order.push(key.clone());
         self.tables.insert(key, table);
     }
 
@@ -606,7 +606,6 @@ impl Folder {
     /// because it can live in another schema.
     fn make_room(&mut self, key: &str) {
         if let Some(mut table) = self.tables.remove(key) {
-            self.order.retain(|other| other != key);
             table.settle(&mut self.additions);
         }
     }
@@ -683,11 +682,6 @@ impl Folder {
         }
         entry.key = new.table_key().to_string();
         entry.display = new.display;
-        for slot in &mut self.order {
-            if slot == table.table_key() {
-                slot.clone_from(&entry.key);
-            }
-        }
         self.tables.insert(entry.key.clone(), entry);
     }
 
@@ -718,9 +712,7 @@ impl Folder {
         if self.temporary.remove(&name.key) {
             return;
         }
-        if self.tables.remove(name.table_key()).is_some() {
-            self.order.retain(|key| key != name.table_key());
-        } else if !if_exists {
+        if self.tables.remove(name.table_key()).is_none() && !if_exists {
             let detail = format!("DROP TABLE {}: no migration creates this table", name.display);
             self.note(origin, NoteKind::AlterUnknownTable, detail);
         }
@@ -754,6 +746,7 @@ impl Folder {
             columns: Vec::new(),
             dropped_count: 0,
             id,
+            created: false,
             stage: Stage::Settled,
         })
     }
