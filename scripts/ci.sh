@@ -1,5 +1,5 @@
 #!/bin/sh
-# The full local verification matrix: fmt, clippy, tests, feature/target checks, wasm smoke.
+# The full local verification matrix: fmt, clippy, tests, wasm smoke.
 # Soft-skips the wasip1 leg when the wasi-sdk or wasmtime are absent: enforce where present,
 # never block on missing tooling.
 set -eu
@@ -11,10 +11,6 @@ echo "== clippy (all features, deny warnings)"
 cargo clippy --workspace --all-features -- -D warnings
 echo "== tests (all features)"
 cargo test --workspace --all-features
-echo "== tests (sqlparser)"
-cargo test -p rowdiet-core -p rowdiet --no-default-features
-echo "== core on wasm32-unknown-unknown (no default features)"
-cargo check -p rowdiet-core --no-default-features --target wasm32-unknown-unknown
 WASI_SDK="${WASI_SDK:-/opt/wasi-sdk-33.0}"
 if [ -d "$WASI_SDK" ] && command -v wasmtime >/dev/null 2>&1; then
     echo "== wasip1 module + wasmtime smoke"

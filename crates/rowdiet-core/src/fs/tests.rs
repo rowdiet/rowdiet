@@ -49,18 +49,6 @@ fn the_name_of_the_folder_is_no_version() {
 }
 
 #[test]
-fn the_feature_selects_the_parser() {
-    let dir = std::env::temp_dir().join(format!("rowdiet-fs-test-{}-parser", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    // sqlparser has no exclusion constraints.
-    let sql = "CREATE TABLE room (id bigint, EXCLUDE USING gist (id WITH =));";
-    std::fs::write(dir.join("V1.sql"), sql).unwrap();
-    let analysis = analyze_dir(&dir, &Config::default()).unwrap();
-    assert_eq!(analysis.is_clean(), cfg!(feature = "pg-exact"), "{analysis}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn version_order_beats_lexicographic_order() {
     // "V10" sorts before "V2" lexicographically; version order must win or the ALTER in V10
     // arrives before its CREATE. Pins the filename-extraction feeding version::compare (its

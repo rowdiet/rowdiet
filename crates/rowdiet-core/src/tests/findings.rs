@@ -1,12 +1,11 @@
 //! What one migration adds to a table, and when that is worth a finding.
 
-use super::BACKENDS;
-use crate::{Analysis, Checked, Config, Error, NoteKind, SqlSource, analyze_sources, analyze_sources_with};
+use crate::{Analysis, Checked, Config, Error, NoteKind, SqlSource, analyze_sources};
 
 /// Columns whose written order costs 8 bytes in a new table.
 const WASTEFUL: &str = "a boolean, b bigint, c boolean, d bigint";
 
-/// Checks `V1.sql`, `V2.sql` and so on. Both parsers have to find the same.
+/// Checks `V1.sql`, `V2.sql` and so on.
 fn check_after(after: Option<&str>, migrations: &[&str]) -> Result<Analysis, Error> {
     let sources: Vec<SqlSource> = migrations
         .iter()
@@ -17,13 +16,7 @@ fn check_after(after: Option<&str>, migrations: &[&str]) -> Result<Analysis, Err
         after: after.map(|version| version.parse().unwrap()),
         ..Config::default()
     };
-    let analysis = analyze_sources(&sources, &config);
-    let report = |analysis: &Analysis| (findings(analysis), fixes(analysis), notes(analysis));
-    for &backend in BACKENDS {
-        let other = analyze_sources_with(backend, &sources, &config);
-        assert_eq!(other.as_ref().map(report), analysis.as_ref().map(report), "{backend:?}");
-    }
-    analysis
+    analyze_sources(&sources, &config)
 }
 
 fn check(migrations: &[&str]) -> Analysis {
@@ -44,10 +37,6 @@ fn findings(analysis: &Analysis) -> Vec<String> {
             )
         })
         .collect()
-}
-
-fn fixes(analysis: &Analysis) -> Vec<String> {
-    analysis.findings.iter().map(|finding| finding.fix.clone()).collect()
 }
 
 fn notes(analysis: &Analysis) -> Vec<String> {
@@ -869,13 +858,11 @@ fn a_type_can_be_described() {
         "SELECT 1",
     ] {
         let sql = format!("{create}; CREATE TABLE t (a boolean, b tag, c boolean, d tag);");
-        for &backend in BACKENDS {
-            let check = |config: &Config| analyze_sources_with(backend, &[SqlSource::new("V1", &sql)], config).unwrap();
-            assert_eq!(findings(&check(&Config::default())), [""; 0], "{backend:?} {create}");
-            let analysis = check(&described);
-            assert_eq!(findings(&analysis), ["V1:1 t: a c b d (8)"], "{backend:?} {create}");
-            assert_eq!(analysis.notes, [], "{backend:?} {create}");
-        }
+        let check = |config: &Config| analyze_sources(&[SqlSource::new("V1", &sql)], config).unwrap();
+        assert_eq!(findings(&check(&Config::default())), [""; 0], "{create}");
+        let analysis = check(&described);
+        assert_eq!(findings(&analysis), ["V1:1 t: a c b d (8)"], "{create}");
+        assert_eq!(analysis.notes, [], "{create}");
     }
 }
 

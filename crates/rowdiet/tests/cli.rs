@@ -384,16 +384,6 @@ fn cargo_subcommand_shim() {
     assert_eq!(run("wasteful"), Some(1));
 }
 
-// sqlparser has no exclusion constraints.
-#[cfg(feature = "pg-exact")]
-#[test]
-fn the_grammar_of_postgres_reads_the_files() {
-    let sql = "CREATE TABLE room (a boolean, b bigint, c boolean, d bigint, EXCLUDE USING gist (b WITH =));";
-    let dir = TempDir::new("grammar", &[("V1.sql", sql)]);
-    let out = bin().arg(&dir.0).output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-}
-
 #[test]
 fn help_and_version_are_no_errors() {
     for (flag, start) in [("--help", "Finds the columns"), ("--version", "rowdiet ")] {

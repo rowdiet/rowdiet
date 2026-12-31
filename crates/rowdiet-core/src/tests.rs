@@ -6,13 +6,7 @@ fn src(name: &str, sql: &str) -> SqlSource {
     SqlSource::new(name, sql)
 }
 
-const BACKENDS: &[ParserBackend] = &[
-    ParserBackend::Sqlparser,
-    #[cfg(feature = "pg-exact")]
-    ParserBackend::PgExact,
-];
-
-/// One migration, with the default configuration and parser.
+/// One migration, with the default configuration.
 fn analyze(name: &str, sql: &str) -> Analysis {
     analyze_sources(&[src(name, sql)], &Config::default()).unwrap()
 }
@@ -153,263 +147,9 @@ fn serial_primary_key_table_already_optimal() {
     assert_eq!(t.avoidable_bytes_per_row, 0.0);
 }
 
-/// The pg-exact backend doubles as the differential oracle: both parsers must produce the same
-/// DdlOps (modulo display text) and the same analysis numbers over everything both can parse.
-#[cfg(feature = "pg-exact")]
-mod differential {
-    use crate::catalog::TypeRef;
-    use crate::extract::{DdlOp, RawColumn, RawName};
-    use crate::{Config, ParserBackend, SqlSource, analyze_sources_with, extract, extract_pgq};
-
-    const CORPUS: &[&str] = &[
-        "CREATE TABLE s1.t1 (flag boolean NOT NULL, id bigint NOT NULL);",
-        "DROP TABLE s1.t1, s2.t2;",
-        "CREATE TABLE account (active boolean NOT NULL, id bigint PRIMARY KEY, kind smallint NOT NULL, balance bigint NOT NULL)",
-        "CREATE TABLE ints (a int, b integer, c int4, d int8, e bigint, f smallint, g real, h double precision, i float4, j float8)",
-        "CREATE TABLE chars (a varchar(255), b character varying(31), c char(10), d char, e varchar, f text)",
-        "CREATE TABLE times (a timestamptz, b timestamp with time zone, c timestamp(6) without time zone, d time, e time(3) with time zone, f timetz, g date, h interval)",
-        "CREATE TABLE nums (a numeric(10,2), b decimal(12,4), c numeric, d bit(4), e bit varying(8))",
-        "CREATE TABLE arrs (a int[], b bigint[], c double precision[][], d numeric(10,2)[], e varchar(16)[], f text[])",
-        "CREATE TABLE serials (id bigserial PRIMARY KEY, n serial, m smallserial)",
-        "CREATE TABLE nn (a int NOT NULL, b int GENERATED ALWAYS AS IDENTITY, c int, PRIMARY KEY (a, c))",
-        "CREATE TABLE cu (a my_schema.status_enum, b citext, c vector(768), d tstzrange, e int4range, f inet, g macaddr, h money, i oid, j xml, k tsvector, l point, m uuid, n jsonb, o bytea)",
-        "CREATE TABLE \"my schema\".\"My Table\" (\"select\" int, \"Weird Col\" text, UnQuoted int)",
-        "CREATE TABLE t4 (a text DEFAULT 'x; y', b int)",
-        "CREATE TEMPORARY TABLE tmp (a int)",
-        "ALTER TABLE t ADD COLUMN z timestamptz NOT NULL",
-        "ALTER TABLE t ADD COLUMN IF NOT EXISTS w int",
-        "ALTER TABLE t ADD COLUMN x int, ADD COLUMN y text",
-        "ALTER TABLE t DROP COLUMN a",
-        "ALTER TABLE t RENAME COLUMN a TO b",
-        "ALTER TABLE t RENAME TO u",
-        "ALTER TABLE t ALTER COLUMN c TYPE bigint",
-        "ALTER TABLE t ALTER COLUMN c SET NOT NULL",
-        "ALTER TABLE t ALTER COLUMN c DROP NOT NULL",
-        "ALTER TABLE t ADD PRIMARY KEY (a)",
-        "ALTER TABLE t ADD CONSTRAINT pk PRIMARY KEY (a)",
-        "CREATE TYPE status AS ENUM ('a','b')",
-        "CREATE TYPE pair AS (x int, y int)",
-        "CREATE TYPE br AS RANGE (SUBTYPE = int8)",
-        "CREATE DOMAIN code AS varchar(20)",
-        "DROP TABLE IF EXISTS a, b",
-        "DROP TYPE status",
-        "ALTER TYPE status RENAME TO status_v2",
-        "ALTER TYPE public.status RENAME TO status_v2",
-        "CREATE TABLE g (a int, b int NOT NULL GENERATED ALWAYS AS (a + 1) STORED)",
-        "ALTER TABLE g ADD COLUMN c bigint GENERATED ALWAYS AS (a * 2) STORED",
-        "CREATE TABLE copy (flag boolean, LIKE app.Base)",
-        "CREATE INDEX i ON t (a)",
-        "CREATE TABLE part_parent (a int NOT NULL, b bigint NOT NULL) PARTITION BY RANGE (a)",
-        "CREATE TABLE part_child PARTITION OF part_parent FOR VALUES FROM (1) TO (10)",
-    ];
-
-    fn norm_name(n: RawName) -> RawName {
-        RawName {
-            display: n.key.clone(),
-            key: n.key,
-        }
-    }
-
-    fn norm_type(t: TypeRef) -> TypeRef {
-        TypeRef {
-            display: format!("{}/{}", t.key, t.dims),
-            key: t.key,
-            char_len: t.char_len,
-            dims: t.dims,
-        }
-    }
-
-    fn norm_col(c: RawColumn) -> RawColumn {
-        RawColumn {
-            display: c.key.clone(),
-            key: c.key,
-            type_ref: norm_type(c.type_ref),
-            not_null: c.not_null,
-            generated: c.generated,
-        }
-    }
-
-    fn norm(op: DdlOp) -> DdlOp {
-        match op {
-            DdlOp::CreateTable {
-                name,
-                columns,
-                pk_columns,
-                if_not_exists,
-                is_ctas,
-                incomplete_columns,
-                temporary,
-                partition_of,
-                like_source,
-            } => DdlOp::CreateTable {
-                name: norm_name(name),
-                columns: columns.into_iter().map(norm_col).collect(),
-                pk_columns,
-                if_not_exists,
-                is_ctas,
-                incomplete_columns,
-                temporary,
-                partition_of: partition_of.map(norm_name),
-                like_source: like_source.map(norm_name),
-            },
-            DdlOp::AddColumn {
-                table,
-                column,
-                if_not_exists,
-            } => DdlOp::AddColumn {
-                table: norm_name(table),
-                column: norm_col(column),
-                if_not_exists,
-            },
-            DdlOp::DropColumns {
-                table,
-                columns,
-                if_exists,
-            } => DdlOp::DropColumns {
-                table: norm_name(table),
-                columns,
-                if_exists,
-            },
-            DdlOp::RenameColumn { table, old, new } => DdlOp::RenameColumn {
-                table: norm_name(table),
-                old,
-                new,
-            },
-            DdlOp::RenameTable { table, new } => DdlOp::RenameTable {
-                table: norm_name(table),
-                new: norm_name(new),
-            },
-            DdlOp::SetColumnType {
-                table,
-                column,
-                type_ref,
-            } => DdlOp::SetColumnType {
-                table: norm_name(table),
-                column,
-                type_ref: norm_type(type_ref),
-            },
-            DdlOp::SetNotNull { table, column, value } => DdlOp::SetNotNull {
-                table: norm_name(table),
-                column,
-                value,
-            },
-            DdlOp::DropTables { names, if_exists } => DdlOp::DropTables {
-                names: names.into_iter().map(norm_name).collect(),
-                if_exists,
-            },
-            DdlOp::CreateEnum { name } => DdlOp::CreateEnum { name: norm_name(name) },
-            DdlOp::CreateComposite { name } => DdlOp::CreateComposite { name: norm_name(name) },
-            DdlOp::CreateRange { name, subtype } => DdlOp::CreateRange {
-                name: norm_name(name),
-                subtype: subtype.map(norm_type),
-            },
-            DdlOp::CreateDomain { name, base } => DdlOp::CreateDomain {
-                name: norm_name(name),
-                base: norm_type(base),
-            },
-            DdlOp::DropTypes { names } => DdlOp::DropTypes {
-                names: names.into_iter().map(norm_name).collect(),
-            },
-            DdlOp::RenameType { name, new } => DdlOp::RenameType {
-                name: norm_name(name),
-                new: norm_name(new),
-            },
-            DdlOp::Irrelevant => DdlOp::Irrelevant,
-        }
-    }
-
-    #[test]
-    fn backends_agree_on_extracted_ops() {
-        for sql in CORPUS {
-            let via_sqlparser: Vec<DdlOp> = extract::extract(&extract::preprocessed(sql))
-                .expect(sql)
-                .into_iter()
-                .map(norm)
-                .collect();
-            let via_pgq: Vec<DdlOp> = extract_pgq::extract(sql).expect(sql).into_iter().map(norm).collect();
-            assert_eq!(via_sqlparser, via_pgq, "{sql}");
-        }
-    }
-
-    #[test]
-    fn partition_children_inherit_parent_layout() {
-        let sql = "CREATE TABLE evt (flag boolean NOT NULL, id bigint NOT NULL) PARTITION BY RANGE (id);\nCREATE TABLE evt_1 PARTITION OF evt FOR VALUES FROM (1) TO (10);";
-        for backend in [ParserBackend::Sqlparser, ParserBackend::PgExact] {
-            let analysis = analyze_sources_with(
-                backend,
-                &[SqlSource {
-                    name: "V1__evt.sql".into(),
-                    sql: sql.into(),
-                }],
-                &Config::default(),
-            )
-            .unwrap();
-            let child = &analysis.tables[1];
-            assert_eq!(child.name, "evt_1");
-            assert_eq!(child.natts, 2, "{backend:?}");
-            assert!(!child.incomplete);
-            assert_eq!(
-                child.avoidable_bytes_per_row,
-                analysis.tables[0].avoidable_bytes_per_row
-            );
-            assert!(analysis.notes.is_empty(), "{backend:?}: {:?}", analysis.notes);
-        }
-    }
-
-    #[test]
-    fn do_block_scan_agrees_across_backends() {
-        let sql = "DO $$ BEGIN CREATE TYPE mood AS ENUM ('ok','bad'); EXCEPTION WHEN duplicate_object THEN null; END $$;\nCREATE TABLE t (m mood NOT NULL, id bigint NOT NULL);\nDO $$ BEGIN IF true THEN ALTER TABLE t ADD COLUMN x int; END IF; END $$;";
-        for backend in [ParserBackend::Sqlparser, ParserBackend::PgExact] {
-            let analysis = analyze_sources_with(
-                backend,
-                &[SqlSource {
-                    name: "V1__do.sql".into(),
-                    sql: sql.into(),
-                }],
-                &Config::default(),
-            )
-            .unwrap();
-            let t = &analysis.tables[0];
-            assert_eq!(t.natts, 3, "{backend:?}");
-            assert!(t.assumed_types.is_empty(), "{backend:?}");
-            assert!(t.incomplete, "{backend:?}");
-            assert_eq!(analysis.notes.len(), 1, "{backend:?}: {:?}", analysis.notes);
-        }
-    }
-
-    #[test]
-    fn backends_agree_on_full_analysis() {
-        let sources = vec![
-            SqlSource {
-                name: "V1__init.sql".into(),
-                sql: "CREATE TYPE order_status AS ENUM ('new','paid');\nCREATE UNLOGGED TABLE orders (flag boolean NOT NULL, id bigint PRIMARY KEY, status order_status NOT NULL, note text);".into(),
-            },
-            SqlSource {
-                name: "V2__add.sql".into(),
-                sql: "ALTER TABLE orders ADD COLUMN created_at timestamptz NOT NULL, ADD COLUMN meta jsonb;".into(),
-            },
-        ];
-        let a = analyze_sources_with(ParserBackend::Sqlparser, &sources, &Config::default()).unwrap();
-        let b = analyze_sources_with(ParserBackend::PgExact, &sources, &Config::default()).unwrap();
-        assert!(!a.findings.is_empty());
-        assert_eq!(a.findings, b.findings);
-        assert_eq!(a.tables.len(), b.tables.len());
-        for (x, y) in a.tables.iter().zip(&b.tables) {
-            assert_eq!(x.name, y.name);
-            assert_eq!(x.natts, y.natts, "{}", x.name);
-            assert_eq!(x.tier, y.tier);
-            assert_eq!(x.current.padding, y.current.padding);
-            assert_eq!(x.suggested.padding, y.suggested.padding);
-            assert_eq!(x.avoidable_bytes_per_row, y.avoidable_bytes_per_row);
-            assert_eq!(x.suggested_order, y.suggested_order);
-        }
-    }
-}
-
-/// Guard pins for the pg-exact protobuf mapping — non-type statements that share a protobuf
+/// Guard pins for the protobuf mapping — non-type statements that share a protobuf
 /// shape with type DDL must map to Irrelevant, not register phantom types. (Both guards showed
 /// up as surviving replace-with-true mutants before these tests.)
-#[cfg(feature = "pg-exact")]
 mod pgq_guards {
     use crate::extract::DdlOp;
     use crate::extract_pgq;
@@ -473,9 +213,8 @@ fn float_precision_selects_storage_width() {
     );
 }
 
-#[cfg(feature = "pg-exact")]
 mod pgq_partition_options {
-    use crate::{ParserBackend, SqlSource, analyze_sources_with};
+    use super::analyze;
 
     #[test]
     fn with_options_children_gain_no_phantom_columns() {
@@ -483,15 +222,7 @@ mod pgq_partition_options {
         // must not become a column of type "unknown".
         let sql = "CREATE TABLE p (flag boolean NOT NULL, id bigint NOT NULL) PARTITION BY RANGE (id);\n\
                    CREATE TABLE c PARTITION OF p (id WITH OPTIONS NOT NULL) FOR VALUES FROM (1) TO (2);";
-        let analysis = analyze_sources_with(
-            ParserBackend::PgExact,
-            &[SqlSource {
-                name: "V1__p.sql".into(),
-                sql: sql.into(),
-            }],
-            &crate::Config::default(),
-        )
-        .unwrap();
+        let analysis = analyze("V1__p.sql", sql);
         assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
         let child = analysis.tables.iter().find(|t| t.name == "c").unwrap();
         let parent = analysis.tables.iter().find(|t| t.name == "p").unwrap();
@@ -632,39 +363,16 @@ mod audit_fixes_model {
     }
 }
 
-#[cfg(feature = "pg-exact")]
-mod keying_portability {
-    use crate::{Config, ParserBackend, SqlSource, analyze_sources_with};
-
-    #[test]
-    fn mixed_case_names_key_identically_across_backends() {
-        let sql = "CREATE TABLE MyTable (flag boolean NOT NULL, id bigint NOT NULL);";
-        let src = SqlSource {
-            name: "V1__m.sql".into(),
-            sql: sql.into(),
-        };
-        let a = analyze_sources_with(ParserBackend::Sqlparser, std::slice::from_ref(&src), &Config::default()).unwrap();
-        let b = analyze_sources_with(ParserBackend::PgExact, &[src], &Config::default()).unwrap();
-        assert_eq!(a.tables[0].name, "mytable");
-        assert_eq!(b.tables[0].name, "mytable");
-        assert_eq!(a.tables[0].display, "MyTable");
-        assert_eq!(a.tables[0].current, b.tables[0].current);
-    }
-}
-
 mod schema_qualification {
-    use super::{BACKENDS, analyze, src};
-    use crate::{Config, analyze_sources_with};
+    use super::analyze;
 
     #[test]
     fn only_ascii_letters_fold() {
         let sql =
             "CREATE TABLE \u{dc}BER_Gr\u{f6}\u{df}e (id int); ALTER TABLE \u{dc}ber_GR\u{f6}\u{df}E ADD COLUMN b int;";
-        for backend in BACKENDS {
-            let analysis = analyze_sources_with(*backend, &[src("V1__u.sql", sql)], &Config::default()).unwrap();
-            let tables: Vec<(&str, usize)> = analysis.tables.iter().map(|t| (t.name.as_str(), t.natts)).collect();
-            assert_eq!(tables, [("\u{dc}ber_gr\u{f6}\u{df}e", 2)], "{backend:?}");
-        }
+        let analysis = analyze("V1__u.sql", sql);
+        let tables: Vec<(&str, usize)> = analysis.tables.iter().map(|t| (t.name.as_str(), t.natts)).collect();
+        assert_eq!(tables, [("\u{dc}ber_gr\u{f6}\u{df}e", 2)]);
     }
 
     #[test]
@@ -676,12 +384,10 @@ mod schema_qualification {
             CREATE TABLE \"Q.x\".\"Old\" (a int);
             ALTER TABLE \"Q.x\".\"Old\" RENAME TO \"New\";
             ALTER TABLE \"Q.x\".\"New\" ADD COLUMN b int, ADD COLUMN c int, ADD COLUMN d int;";
-        for backend in BACKENDS {
-            let analysis = analyze_sources_with(*backend, &[src("V1__r.sql", sql)], &Config::default()).unwrap();
-            let tables: Vec<(&str, usize)> = analysis.tables.iter().map(|t| (t.name.as_str(), t.natts)).collect();
-            assert_eq!(tables, [("s.new", 3), ("new", 2), ("Q.x.New", 4)], "{backend:?}");
-            assert!(analysis.notes.is_empty(), "{backend:?}: {:?}", analysis.notes);
-        }
+        let analysis = analyze("V1__r.sql", sql);
+        let tables: Vec<(&str, usize)> = analysis.tables.iter().map(|t| (t.name.as_str(), t.natts)).collect();
+        assert_eq!(tables, [("s.new", 3), ("new", 2), ("Q.x.New", 4)]);
+        assert!(analysis.notes.is_empty(), "{:?}", analysis.notes);
     }
 
     #[test]
@@ -709,12 +415,10 @@ mod schema_qualification {
                  ALTER TABLE {other} RENAME TO u; ALTER TABLE u ADD c int;
                  CREATE TABLE {create} (a int); DROP TABLE {other};"
             );
-            for backend in BACKENDS {
-                let analysis = analyze_sources_with(*backend, &[src("V1.sql", &sql)], &Config::default()).unwrap();
-                let tables: Vec<(&str, usize)> = analysis.tables.iter().map(|t| (t.name.as_str(), t.natts)).collect();
-                assert_eq!(tables, [("u", 3), ("app.t", 1), ("copy", 2)], "{backend:?} {sql}");
-                assert!(analysis.notes.is_empty(), "{backend:?} {sql}: {:?}", analysis.notes);
-            }
+            let analysis = analyze("V1.sql", &sql);
+            let tables: Vec<(&str, usize)> = analysis.tables.iter().map(|t| (t.name.as_str(), t.natts)).collect();
+            assert_eq!(tables, [("u", 3), ("app.t", 1), ("copy", 2)], "{sql}");
+            assert!(analysis.notes.is_empty(), "{sql}: {:?}", analysis.notes);
         }
     }
 
@@ -800,13 +504,6 @@ fn duplicate_column_in_create_is_loud_and_kept_once() {
         analysis.notes
     );
     assert!(analysis.findings.is_empty(), "{analysis}");
-    #[cfg(feature = "pg-exact")]
-    {
-        let exact =
-            analyze_sources_with(ParserBackend::PgExact, &[src("V1__dup.sql", sql)], &Config::default()).unwrap();
-        assert_eq!(exact.tables[0].natts, 4);
-        assert!(exact.tables[0].incomplete);
-    }
 }
 
 #[test]

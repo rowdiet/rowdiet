@@ -25,7 +25,6 @@
 mod catalog;
 #[doc(hidden)]
 pub mod extract;
-#[cfg(feature = "pg-exact")]
 #[doc(hidden)]
 pub mod extract_pgq;
 mod fold;
@@ -93,24 +92,8 @@ impl SqlSource {
     }
 }
 
-/// Which parser produces the `DdlOp` stream. Both feed the identical fold/layout/report pipeline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum ParserBackend {
-    /// Pure-Rust sqlparser (the wasm-bindgen-compatible path).
-    #[cfg_attr(not(feature = "pg-exact"), default)]
-    #[cfg_attr(feature = "pg-exact", allow(dead_code, reason = "the tests compare both parsers"))]
-    Sqlparser,
-    /// The real PostgreSQL 17 grammar via libpg_query (native / wasip1 targets only).
-    #[cfg(feature = "pg-exact")]
-    #[default]
-    PgExact,
-}
-
 /// Analyze migrations. Each source is one, and those with a version in their name are replayed in the
 /// order of the versions. The others come behind them, in the given order.
-///
-/// The feature `pg-exact` reads the SQL with the parser of PostgreSQL 17. Without it the parser is
-/// sqlparser, which builds without a C compiler and cannot read some statements.
 ///
 /// # Errors
 ///
@@ -118,14 +101,6 @@ pub(crate) enum ParserBackend {
 /// or none has a version, or two folders use the same version. Also when a source has a NUL character,
 /// which is what is left of UTF-16. Statements that fail to parse are notes in the analysis.
 pub fn analyze_sources(sources: &[SqlSource], config: &Config) -> Result<Analysis, Error> {
-    analyze_sources_with(ParserBackend::default(), sources, config)
-}
-
-pub(crate) fn analyze_sources_with(
-    backend: ParserBackend,
-    sources: &[SqlSource],
-    config: &Config,
-) -> Result<Analysis, Error> {
     if let Some(source) = sources.iter().find(|source| source.sql.contains('\0')) {
         return Err(Error(format!("{} is no UTF-8 text", source.name)));
     }
@@ -143,7 +118,7 @@ pub(crate) fn analyze_sources_with(
         };
         checked += usize::from(new);
         folder.start_migration(new);
-        replay(backend, &mut folder, migration.source);
+        replay(&mut folder, migration.source);
         folder.end_migration();
     }
     let folded = folder.finish();
@@ -160,14 +135,14 @@ pub(crate) fn analyze_sources_with(
 /// A statement without any of these words changes no table.
 const DDL: [&str; 3] = ["create", "alter", "drop"];
 
-fn replay(backend: ParserBackend, folder: &mut fold::Folder, source: &SqlSource) {
+fn replay(folder: &mut fold::Folder, source: &SqlSource) {
     for statement in split::split(&source.sql) {
         let origin = Origin {
             source: source.name.clone(),
             line: statement.line,
         };
         if is_do_statement(&statement.text) {
-            scan_do_block(backend, folder, &statement, &origin);
+            scan_do_block(folder, &statement, &origin);
             continue;
         }
         // A migration can hold megabytes of rows, so an INSERT goes without a parse.
@@ -177,18 +152,10 @@ fn replay(backend: ParserBackend, folder: &mut fold::Folder, source: &SqlSource)
             }
             continue;
         }
-        match extract_with(backend, &statement.text) {
+        match extract_pgq::extract(&statement.text) {
             Ok(ops) => folder.apply(ops, &origin, statement.ignored),
             Err(error) => folder.skipped(&origin, &error, extract::sniff(&statement.text), statement.ignored),
         }
-    }
-}
-
-fn extract_with(backend: ParserBackend, text: &str) -> Result<Vec<extract::DdlOp>, String> {
-    match backend {
-        ParserBackend::Sqlparser => extract::extract(&extract::preprocessed(text)),
-        #[cfg(feature = "pg-exact")]
-        ParserBackend::PgExact => extract_pgq::extract(text),
     }
 }
 
@@ -200,7 +167,7 @@ fn is_do_statement(text: &str) -> bool {
 
 /// Best-effort scan of a `DO $$ … $$` body: its DDL is folded as if it ran, whatever the plpgsql
 /// around it says.
-fn scan_do_block(backend: ParserBackend, folder: &mut fold::Folder, statement: &split::RawStatement, origin: &Origin) {
+fn scan_do_block(folder: &mut fold::Folder, statement: &split::RawStatement, origin: &Origin) {
     let Some(fragments) = split::split_dollar_body(&statement.text) else {
         if !statement.ignored {
             folder.skipped_block(origin);
@@ -214,7 +181,7 @@ fn scan_do_block(backend: ParserBackend, folder: &mut fold::Folder, statement: &
             line: origin.line + fragment.line - 1,
         };
         let at = |start: usize| origin.behind(&fragment.text[..start]);
-        match scan_fragment(backend, &fragment.text) {
+        match scan_fragment(&fragment.text) {
             FragmentOutcome::NoDdl => {
                 if let Some((start, uses)) = extract::used_by_position(&fragment.text) {
                     folder.used_by_position(&uses, &at(start));
@@ -249,13 +216,13 @@ enum FragmentOutcome {
 
 /// plpgsql fragments carry control-flow prefixes (`BEGIN`, `IF … THEN`), so parse from each
 /// CREATE/ALTER/DROP until one parses. The string of an `EXECUTE` is not read.
-fn scan_fragment(backend: ParserBackend, fragment: &str) -> FragmentOutcome {
+fn scan_fragment(fragment: &str) -> FragmentOutcome {
     // Each attempt parses the rest of the fragment, so without a limit the time is quadratic in the
     // number of keywords: a hostile body with 8,000 of them took 45 s.
     const MAX_PARSE_ATTEMPTS: usize = 32;
     let mut unreadable = FragmentOutcome::NoDdl;
     for start in split::find_words(fragment, &DDL).take(MAX_PARSE_ATTEMPTS) {
-        match extract_with(backend, &fragment[start..]) {
+        match extract_pgq::extract(&fragment[start..]) {
             Ok(ops) => return FragmentOutcome::Ops { ops, start },
             Err(error) => {
                 if let FragmentOutcome::NoDdl = unreadable {

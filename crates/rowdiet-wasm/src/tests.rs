@@ -17,12 +17,6 @@ fn lint_json_end_to_end() {
     assert!(out["text"].as_str().unwrap().starts_with(report), "{out}");
     let command = "::error file=V1__m.sql,line=1,title=rowdiet::";
     assert!(out["github"].as_str().unwrap().starts_with(command), "{out}");
-    let expected_parser = if cfg!(feature = "pg-exact") {
-        "pg-exact"
-    } else {
-        "sqlparser"
-    };
-    assert_eq!(out["parser"], expected_parser);
 }
 
 #[test]
@@ -58,15 +52,6 @@ fn bad_input_reports_error() {
     let out = lint(r#"{"sources": [], "baseline": "{}"}"#);
     let problem = "bad input JSON: unknown field `baseline`";
     assert!(out["error"].as_str().unwrap().starts_with(problem), "{out}");
-}
-
-#[test]
-fn each_module_has_its_parser() {
-    // sqlparser has no exclusion constraints.
-    let sql = "CREATE TABLE room (id bigint, EXCLUDE USING gist (id WITH =));";
-    let out = lint(&serde_json::json!({ "sources": [{ "name": "V1.sql", "sql": sql }] }).to_string());
-    let tables = out["analysis"]["tables"].as_array().unwrap().len();
-    assert_eq!(tables, usize::from(cfg!(feature = "pg-exact")));
 }
 
 #[test]

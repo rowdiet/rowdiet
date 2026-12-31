@@ -43,7 +43,7 @@ BINDGEN_EXTRA_CLANG_ARGS_wasm32_wasip1="--sysroot=$WASI_SDK/share/wasi-sysroot \
 RUSTFLAGS="-C link-arg=-L$WASI_SDK/share/wasi-sysroot/lib/wasm32-wasip1 -C link-arg=-lsetjmp \
   -C link-arg=-lwasi-emulated-signal -C link-arg=-lwasi-emulated-process-clocks \
   -C link-arg=-lwasi-emulated-mman -C link-arg=-lwasi-emulated-getpid" \
-  cargo build --release --target wasm32-wasip1 -p rowdiet-wasm --features pg-exact
+  cargo build --release --target wasm32-wasip1 -p rowdiet-wasm
 ```
 
 Gotchas:

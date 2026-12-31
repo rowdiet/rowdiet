@@ -43,9 +43,7 @@ cargo install rowdiet
 ```
 
 The build needs Rust 1.88, a C compiler and libclang (`libclang-dev` on Debian and Ubuntu), because
-rowdiet reads SQL with the grammar of PostgreSQL 17 ([libpg_query][pg_query]). With
-`--no-default-features` it needs no libclang, and reads SQL with [sqlparser], which knows less of the
-Postgres syntax.
+rowdiet reads SQL with the grammar of PostgreSQL 17 ([libpg_query][pg_query]).
 
 For Gradle and Maven there is [rowdiet-jvm](https://github.com/rowdiet/rowdiet-jvm).
 
@@ -157,8 +155,8 @@ A passing test hides warnings, so `is_clean` is also false when rowdiet cannot r
 a type. To accept a warning, add `-- rowdiet:ignore <reason>` to the statement, or describe the type in
 `Config::assume`.
 
-`rowdiet-core` reads SQL with [sqlparser]. The feature `pg-exact` brings the grammar of PostgreSQL 17, which
-the command uses. It needs a C compiler and libclang, and without it the crate also builds for WebAssembly.
+Like the command, `rowdiet-core` needs a C compiler and libclang. For WebAssembly it builds for
+`wasm32-wasip1`, not for `wasm32-unknown-unknown`.
 
 ## Limits
 
@@ -190,19 +188,18 @@ the command uses. It needs a C compiler and libclang, and without it the crate a
   Actions the annotations need no `--format github`, and the notices and the job summary are gone.
 - **Ignored tables.** A `rowdiet:ignore` at a `CREATE TABLE` covers that statement. A later `ALTER TABLE`
   needs its own.
-- **Parser.** The build selects the parser, so `--parser` is gone. By default the command uses the grammar of
-  PostgreSQL.
+- **Parser.** rowdiet always reads SQL with the grammar of PostgreSQL, so `--parser` is gone.
 - **JSON.** `analysis.findings` replaces `gate` and `gate_exceeded`. The numbers of bytes can be fractions,
   because they describe a typical row. `padding` includes the space at the end of the row, and
   `avoidable_bytes_per_row` is 0 below 3 bytes. `type_display` has the names that the grammar of PostgreSQL
   gives, such as `int8`. The `name` of a table leaves out the schema `public`. `altered_in`, `any_nullable`,
   `fail_over`, `known_type`, `layout_signature`, `offset` and `proven_short` are gone, and so are the notes
   `alter_skipped_table`, `empty_scan` and `unused_ignore_marker`.
-- **WebAssembly module.** The output has the finished report in `text` and `github`. An unknown key in the
-  input is an error.
+- **WebAssembly module.** The output has the finished report in `text` and `github`, and `parser` is gone. An
+  unknown key in the input is an error.
 - **Library.** `analysis.findings` replaces `worst_avoidable()` and `gated_tables()`. `analyze_sources`
-  returns a `Result`, and `analyze_dir` fails on a folder without SQL files. The feature `pg-exact` selects
-  the parser, so `ParserBackend` is gone.
+  returns a `Result`, and `analyze_dir` fails on a folder without SQL files. The feature `pg-exact` and
+  `ParserBackend` are gone, because the grammar of PostgreSQL is the only parser.
 
 ## Other tools
 
@@ -218,4 +215,3 @@ MIT OR Apache-2.0.
 [pgstorage]: https://www.postgresql.org/docs/current/storage-page-layout.html
 [colpos]: https://wiki.postgresql.org/wiki/Alter_column_position
 [pg_query]: https://github.com/pganalyze/libpg_query
-[sqlparser]: https://github.com/apache/datafusion-sqlparser-rs

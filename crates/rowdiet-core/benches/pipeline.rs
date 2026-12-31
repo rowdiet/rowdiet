@@ -1,11 +1,10 @@
 //! Criterion benches over the real pipeline stages — split, extract, fold, layout, report,
 //! version ordering, plus end-to-end `analyze_sources` on synthetic corpora built in
-//! code (nothing checked in, nothing private). Run `cargo bench --bench pipeline`; the
-//! extract benches also cover libpg_query when built with `--features pg-exact`.
+//! code (nothing checked in, nothing private). Run `cargo bench --bench pipeline`.
 
 use criterion::{Criterion, Throughput};
 use rowdiet_core::layout::{self, ColumnKind, Offsets, Place};
-use rowdiet_core::{Config, SqlSource, Version, analyze_sources, extract, split};
+use rowdiet_core::{Config, SqlSource, Version, analyze_sources, extract_pgq, split};
 use std::fmt::Write as _;
 use std::hint::black_box;
 
@@ -139,20 +138,11 @@ fn bench_extract(c: &mut Criterion) {
     let alter = "ALTER TABLE wide ADD COLUMN late timestamptz NOT NULL";
     let mut group = c.benchmark_group("extract");
     group.bench_function("create_wide_120", |b| {
-        b.iter(|| extract::extract(black_box(&wide)).unwrap());
+        b.iter(|| extract_pgq::extract(black_box(&wide)).unwrap());
     });
-    group.bench_function("alter_add", |b| b.iter(|| extract::extract(black_box(alter)).unwrap()));
-    // The probe runs on every statement, and almost none needs the rewrite.
-    group.bench_function("preprocess_miss", |b| {
-        b.iter(|| extract::preprocessed(black_box(&wide)));
+    group.bench_function("alter_add", |b| {
+        b.iter(|| extract_pgq::extract(black_box(alter)).unwrap());
     });
-    #[cfg(feature = "pg-exact")]
-    {
-        use rowdiet_core::extract_pgq;
-        group.bench_function("pgq_create_wide_120", |b| {
-            b.iter(|| extract_pgq::extract(black_box(&wide)).unwrap());
-        });
-    }
     group.finish();
 }
 

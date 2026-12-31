@@ -1,6 +1,6 @@
 use super::*;
-use crate::extract;
 use crate::layout::{Align, ColumnKind};
+use crate::{extract, extract_pgq};
 use std::collections::BTreeMap;
 
 fn origin(line: u32) -> Origin {
@@ -14,7 +14,7 @@ fn folded(statements: &[&str]) -> (Vec<FoldedTable>, Vec<Note>) {
     let mut folder = Folder::new(BTreeMap::new());
     for (i, stmt) in statements.iter().enumerate() {
         let o = origin(i as u32 + 1);
-        match extract::extract(stmt) {
+        match extract_pgq::extract(stmt) {
             Ok(ops) => folder.apply(ops, &o, false),
             Err(e) => folder.skipped(&o, &e, extract::sniff(stmt), false),
         }
@@ -75,7 +75,7 @@ fn alter_unknown_table_notes() {
 #[test]
 fn skipped_create_is_noted_once() {
     let (tables, notes) = folded(&[
-        "CREATE TABLE broken (LIKE other INCLUDING ALL)",
+        "CREATE TABLE broken (a int nonsense grammar)",
         "ALTER TABLE broken ADD COLUMN a int",
         "ALTER TABLE broken DROP COLUMN b",
         "DROP TABLE broken",
@@ -264,7 +264,7 @@ fn older_migrations_leave_no_notes() {
         (true, "ALTER TABLE t ADD COLUMN c wat_type"),
     ] {
         folder.start_migration(new);
-        folder.apply(extract::extract(sql).unwrap(), &origin(1), false);
+        folder.apply(extract_pgq::extract(sql).unwrap(), &origin(1), false);
         folder.end_migration();
     }
     let folded = folder.finish();

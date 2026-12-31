@@ -16,14 +16,5 @@ rowdiet-core = { workspace = true, features = ["serde", "fs"] }
 clap.workspace = true
 serde_json.workspace = true
 
-[features]
-# The CLI reads SQL with PostgreSQL's own grammar, which is C. Without default features it uses sqlparser.
-default = ["pg-exact"]
-pg-exact = ["rowdiet-core/pg-exact"]
-
-[package.metadata.docs.rs]
-# Same feature set as the shipped binary (pg-exact is default), stated explicitly for the docs.rs build.
-all-features = true
-
 [lints]
 workspace = true

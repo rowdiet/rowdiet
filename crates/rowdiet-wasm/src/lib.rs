@@ -19,10 +19,9 @@
 //! Input JSON: `{"sources": [{"name": "V1__x.sql", "sql": "..."}], "assume": ["ean13=fixed:8:d"],
 //! "after": "133"}`, where `assume` and `after` are optional.
 //!
-//! Output JSON: `{"rowdiet": "<version>", "parser": "...", "text": "...", "github": "...",
-//! "analysis": {...}}`. The check fails when `analysis.findings` has entries. `text` is the report
-//! to print, `github` the same one with workflow commands for GitHub Actions. Errors come back as
-//! `{"error": "..."}`.
+//! Output JSON: `{"rowdiet": "<version>", "text": "...", "github": "...", "analysis": {...}}`. The
+//! check fails when `analysis.findings` has entries. `text` is the report to print, `github` the same
+//! one with workflow commands for GitHub Actions. Errors come back as `{"error": "..."}`.
 
 use rowdiet_core::{Config, SqlSource, Version, analyze_sources, parse_assume_spec, render};
 
@@ -77,20 +76,11 @@ fn lint(input: &str) -> Result<String, String> {
     let analysis = analyze_sources(&sources, &config).map_err(|e| e.to_string())?;
     let value = serde_json::json!({
         "rowdiet": env!("CARGO_PKG_VERSION"),
-        "parser": parser_name(),
         "text": render::text(&analysis),
         "github": render::github(&analysis),
         "analysis": serde_json::to_value(&analysis).map_err(|e| e.to_string())?,
     });
     serde_json::to_string(&value).map_err(|e| e.to_string())
-}
-
-fn parser_name() -> &'static str {
-    if cfg!(feature = "pg-exact") {
-        "pg-exact"
-    } else {
-        "sqlparser"
-    }
 }
 
 /// Allocate a zero-filled `len`-byte input buffer for the host to write UTF-8 JSON into.

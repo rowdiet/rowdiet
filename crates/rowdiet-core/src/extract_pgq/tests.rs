@@ -56,6 +56,7 @@ fn plain_names_stay_unqualified() {
     assert_eq!(col_type("citext").key, "citext");
     assert_eq!(col_type("vector(768)").key, "vector");
     assert_eq!(col_type("my_schema.status_enum").key, "status_enum");
+    assert_eq!(col_type("my_schema.status_enum").display, "my_schema.status_enum");
     assert_eq!(col_type("pg_catalog.text").key, "text");
 }
 
@@ -99,10 +100,10 @@ fn types_print_as_sql_writes_them() {
 #[test]
 fn not_null_detection() {
     let cols = create_columns(
-        "CREATE TABLE t (a int NOT NULL, b int, c uuid PRIMARY KEY, d int GENERATED ALWAYS AS IDENTITY)",
+        "CREATE TABLE t (a int NOT NULL, b int, c uuid PRIMARY KEY, d int GENERATED ALWAYS AS IDENTITY, e int CHECK (e > 0))",
     );
     let nn: Vec<bool> = cols.iter().map(|c| c.not_null).collect();
-    assert_eq!(nn, vec![true, false, true, true]);
+    assert_eq!(nn, vec![true, false, true, true, false]);
 }
 
 #[test]
@@ -158,9 +159,11 @@ fn alter_forms() {
         DdlOp::SetColumnType { type_ref, .. } => assert_eq!(type_ref.key, "int8"),
         other => panic!("{other:?}"),
     }
-    match one("ALTER TABLE t ALTER COLUMN c SET NOT NULL") {
-        DdlOp::SetNotNull { value, .. } => assert!(value),
-        other => panic!("{other:?}"),
+    for (action, expected) in [("SET", true), ("DROP", false)] {
+        match one(&format!("ALTER TABLE t ALTER COLUMN c {action} NOT NULL")) {
+            DdlOp::SetNotNull { value, .. } => assert_eq!(value, expected),
+            other => panic!("{other:?}"),
+        }
     }
     match one("ALTER TABLE t ADD PRIMARY KEY (a)") {
         DdlOp::SetNotNull { column, value, .. } => {
@@ -240,7 +243,7 @@ fn drops() {
 }
 
 #[test]
-fn sqlparser_gaps_parse_natively_here() {
+fn statements_with_less_common_parts() {
     assert_eq!(extract("DO $$ BEGIN NULL; END $$").unwrap(), vec![DdlOp::Irrelevant]);
     match one("CREATE UNLOGGED TABLE ul (a int)") {
         DdlOp::CreateTable { name, columns, .. } => {

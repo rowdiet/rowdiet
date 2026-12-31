@@ -12,10 +12,10 @@ series  →  split  →  extract  →  fold  →  layout  →  report  →  rend
 - `split.rs` cuts a file into statements. It knows the quoting rules of Postgres (dollar quotes with
   tags, backslash escapes in `E''` strings, doubled quotes, nested block comments), so it finds the
   semicolons that end a statement, the line where each one starts, and its ignore comment. It never fails.
-- `extract.rs` (sqlparser) and `extract_pgq.rs` (libpg_query) turn a statement into `DdlOp`s. No other
-  module sees a syntax tree. The tests run both parsers and compare the results. A statement without the
-  words `CREATE`, `ALTER` and `DROP` changes no table and is not parsed, because a migration can hold
-  megabytes of rows.
+- `extract_pgq.rs` turns a statement into `DdlOp`s with libpg_query, the parser of PostgreSQL 17. No other
+  module sees a syntax tree. A statement without the words `CREATE`, `ALTER` and `DROP` changes no table and
+  is not parsed, because a migration can hold megabytes of rows. `extract.rs` has the `DdlOp`s, and reads
+  the words of a statement that does not parse.
 - `fold.rs` replays the operations over a model of the schema, and collects what each new file adds.
 - `layout.rs` places columns in a row and finds a better order.
 - `report.rs` puts the better orders into words.
@@ -271,12 +271,13 @@ Entries that start with a dot are skipped, and links to folders are not followed
 bring in a file twice. Both are read when the command line names them. A link to a file is always read. The JVM
 adapters follow the same rules.
 
-## Parsers
+## Parser
 
-The feature `pg-exact` selects libpg_query, the parser of PostgreSQL 17. Without it a build uses sqlparser.
-The feature is on in the CLI and off in the library, because sqlparser needs no libclang and builds for
-`wasm32-unknown-unknown`. libpg_query cannot be built for that target, which has no libc and no `setjmp`. The
-website therefore runs a `wasm32-wasip1` module, and `wasm/README.md` has the recipe.
+libpg_query, the parser of PostgreSQL 17, reads the statements. It is C, so each build needs a C compiler and
+libclang. It cannot be built for `wasm32-unknown-unknown`, which has no libc and no `setjmp`. The website
+therefore runs a `wasm32-wasip1` module, and `wasm/README.md` has the recipe. Until 0.1 the library had
+sqlparser as a second parser, which needs neither. In the 82 sets of migrations that we measured it left 43
+more statements unread than PostgreSQL's own parser, and it doubled the work on every new kind of statement.
 
 ## Platform
 

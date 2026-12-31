@@ -1,7 +1,5 @@
-//! pg-exact backend: the real PostgreSQL 17 grammar via libpg_query (the `pg_query` crate,
-//! pganalyze's Rust binding) → the same [`DdlOp`] vocabulary as the sqlparser backend.
-//! Native / wasip1 targets only (C build); everything downstream is backend-agnostic, which
-//! makes this both the web-tier parser and the differential oracle for the default backend.
+//! One statement's text → [`DdlOp`]s, with the grammar of PostgreSQL 17 from libpg_query (the
+//! `pg_query` crate). The only module that touches its tree.
 //!
 //! Raw-parse-tree facts this mapping relies on: the scanner has already case-folded unquoted
 //! identifiers; SQL-standard keyword types arrive catalog-qualified (`pg_catalog.int4`), plain
@@ -14,8 +12,7 @@ use crate::extract::{DdlOp, RawColumn, RawName, spelled};
 use pg_query::NodeEnum;
 use pg_query::protobuf as pb;
 
-/// `text` → its [`DdlOp`]s via the PG17 grammar. No preprocessing needed (unlike the sqlparser
-/// backend, this grammar takes `CREATE UNLOGGED TABLE` as-is).
+/// `text` → its [`DdlOp`]s.
 ///
 /// # Errors
 ///

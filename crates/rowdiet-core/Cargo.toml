@@ -12,10 +12,9 @@ homepage.workspace = true
 readme.workspace = true
 
 [dependencies]
-sqlparser.workspace = true
+# The grammar of PostgreSQL 17. It is C, so a build needs a C compiler and libclang.
+pg_query = "=6.1.1"
 serde = { workspace = true, optional = true }
-# PG17 grammar, native-only (C build); used by the pg-exact backend and the differential oracle.
-pg_query = { version = "=6.1.1", optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
@@ -30,7 +29,6 @@ harness = false
 default = ["fs"]
 fs = []
 serde = ["dep:serde"]
-pg-exact = ["dep:pg_query"]
 
 [package.metadata.docs.rs]
 # All features: pg_query vendors its C sources (no network) and its dependents build green on docs.rs inside limits.
