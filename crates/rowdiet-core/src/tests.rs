@@ -127,19 +127,20 @@ fn skipped_qualified_quoted_target_still_flags_the_table() {
 #[test]
 fn a_dropped_column_costs_a_null_bitmap() {
     let drop = "ALTER TABLE w DROP COLUMN c5";
-    for (columns, drop, footprint, rows_per_page) in [
-        (10, "", 64, 120),
+    for (columns, drop, header, footprint, rows_per_page) in [
+        (10, "", 24, 64, 120),
         // As pageinspect shows it on PostgreSQL 17: a NULL for the lost column in a bitmap for all ten.
-        (10, drop, 72, 107),
-        (9, drop, 64, 120),
-        (8, drop, 56, 136),
+        (10, drop, 32, 72, 107),
+        (9, drop, 32, 64, 120),
+        (8, drop, 24, 56, 136),
     ] {
         let list: Vec<String> = (1..=columns).map(|n| format!("c{n} int NOT NULL")).collect();
         let analysis = analyze("V1.sql", &format!("CREATE TABLE w ({}); {drop}", list.join(", ")));
         let table = &analysis.tables[0];
         let numbers = (table.current.footprint, table.current.rows_per_page);
         assert_eq!(numbers, (Some(footprint), Some(rows_per_page)), "{columns} {drop}");
-        assert_eq!(table.natts + table.dropped_columns, columns);
+        assert_eq!(table.header, header, "{columns} {drop}");
+        assert_eq!(table.natts, columns - usize::from(!drop.is_empty()));
         assert_eq!(table.avoidable_bytes_per_row, 0.0);
     }
 }
@@ -156,12 +157,12 @@ fn a_copy_has_the_live_columns_of_its_source() {
         panic!("no tables")
     };
     // The ninth attribute makes the null bitmap of `s` outgrow its header.
-    assert_eq!((source.dropped_columns, source.current.footprint), (1, Some(72)));
+    assert_eq!((source.header, source.current.footprint), (32, Some(72)));
     let names: Vec<&str> = copies.iter().map(|copy| copy.name.as_str()).collect();
     assert_eq!(names, ["copy", "part"]);
     for copy in copies {
         assert_eq!((copy.incomplete, &copy.columns), (false, &source.columns));
-        assert_eq!((copy.dropped_columns, copy.current.footprint), (0, Some(64)));
+        assert_eq!((copy.header, copy.current.footprint), (24, Some(64)));
     }
     assert_eq!(kinds(&analysis.notes), [NoteKind::DroppedColumn]);
 }

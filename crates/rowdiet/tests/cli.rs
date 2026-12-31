@@ -131,8 +131,8 @@ CREATE TABLE t (a boolean, b bigint, c char(3), d bigint);";
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     let at = |line: u32| serde_json::json!({ "source": "db/V1_2__x.sql", "line": line });
-    let column = |name: &str, type_name: &str, kind: serde_json::Value, not_null: bool, pad_before: f64| serde_json::json!({ "name": name, "type_display": type_name, "kind": kind, "not_null": not_null, "pad_before": pad_before });
-    let padding = |bytes: f64| serde_json::json!({ "padding": bytes, "footprint": null, "rows_per_page": null });
+    let column = |name: &str, type_name: &str, kind: serde_json::Value, not_null: bool| serde_json::json!({ "name": name, "type_display": type_name, "kind": kind, "not_null": not_null });
+    let order = |gaps: &[f64], padding: f64| serde_json::json!({ "gaps": gaps, "padding": padding, "footprint": null, "rows_per_page": null });
     let bigint = serde_json::json!({ "fixed": { "len": 8, "align": "double" } });
     let expected = serde_json::json!({
         "rowdiet": env!("CARGO_PKG_VERSION"),
@@ -158,13 +158,13 @@ CREATE TABLE t (a boolean, b bigint, c char(3), d bigint);";
                     "tier": "estimate",
                     "natts": 3,
                     "columns": [
-                        column("id", "uuid", serde_json::json!({ "fixed": { "len": 16, "align": "char" } }), true, 0.0),
-                        column("at", "timestamptz", bigint.clone(), true, 0.0),
-                        column("x", "wat_type", serde_json::json!({ "varlena": { "align": "double", "usual_len": null } }), false, 0.0),
+                        column("id", "uuid", serde_json::json!({ "fixed": { "len": 16, "align": "char" } }), true),
+                        column("at", "timestamptz", bigint.clone(), true),
+                        column("x", "wat_type", serde_json::json!({ "varlena": { "align": "double", "usual_len": null } }), false),
                     ],
-                    "dropped_columns": 0,
-                    "current": padding(3.5),
-                    "suggested": padding(3.5),
+                    "header": 24,
+                    "current": order(&[0.0, 0.0, 0.0, 3.5], 3.5),
+                    "suggested": order(&[0.0, 0.0, 0.0, 3.5], 3.5),
                     "suggested_order": ["id", "at", "x"],
                     "avoidable_bytes_per_row": 0.0,
                 },
@@ -177,14 +177,14 @@ CREATE TABLE t (a boolean, b bigint, c char(3), d bigint);";
                     "tier": "estimate",
                     "natts": 4,
                     "columns": [
-                        column("a", "bool", serde_json::json!({ "fixed": { "len": 1, "align": "char" } }), false, 0.0),
-                        column("b", "int8", bigint.clone(), false, 7.0),
-                        column("c", "bpchar(3)", serde_json::json!({ "varlena": { "align": "int", "usual_len": 4 } }), false, 0.0),
-                        column("d", "int8", bigint, false, 4.0),
+                        column("a", "bool", serde_json::json!({ "fixed": { "len": 1, "align": "char" } }), false),
+                        column("b", "int8", bigint.clone(), false),
+                        column("c", "bpchar(3)", serde_json::json!({ "varlena": { "align": "int", "usual_len": 4 } }), false),
+                        column("d", "int8", bigint, false),
                     ],
-                    "dropped_columns": 0,
-                    "current": padding(11.0),
-                    "suggested": padding(3.0),
+                    "header": 24,
+                    "current": order(&[0.0, 7.0, 0.0, 4.0, 0.0], 11.0),
+                    "suggested": order(&[0.0, 0.0, 3.0, 0.0, 0.0], 3.0),
                     "suggested_order": ["a", "c", "b", "d"],
                     "avoidable_bytes_per_row": 8.0,
                 },

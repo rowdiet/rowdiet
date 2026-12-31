@@ -142,9 +142,9 @@ impl Offsets {
 /// The padding of one column order, summed over [`SAMPLE_ROWS`] typical rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Walk {
-    /// Padding in front of each column.
-    pub before: Vec<u64>,
-    /// All padding, including what fills each row up to a multiple of 8.
+    /// Padding in front of each column, and at the end up to a multiple of 8.
+    pub gaps: Vec<u64>,
+    /// All of it.
     pub padding: u64,
     /// Where the last column ends.
     pub end: Offsets,
@@ -153,14 +153,16 @@ pub struct Walk {
 /// Place `kinds` one behind the other from `start`.
 pub fn walk(kinds: impl IntoIterator<Item = ColumnKind>, start: Offsets) -> Walk {
     let mut end = start;
-    let before: Vec<u64> = kinds.into_iter().map(|kind| end.pass(kind)).collect();
-    let rounding: u64 = (0..)
-        .zip(end.0)
-        .map(|(offset, rows)| rows * pad(offset, MAXALIGN))
-        .sum();
+    let mut gaps: Vec<u64> = kinds.into_iter().map(|kind| end.pass(kind)).collect();
+    gaps.push(
+        (0..)
+            .zip(end.0)
+            .map(|(offset, rows)| rows * pad(offset, MAXALIGN))
+            .sum(),
+    );
     Walk {
-        padding: before.iter().sum::<u64>() + rounding,
-        before,
+        padding: gaps.iter().sum(),
+        gaps,
         end,
     }
 }

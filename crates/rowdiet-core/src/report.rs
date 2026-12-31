@@ -166,8 +166,11 @@ pub struct TableReport {
     pub incomplete: bool,
     /// How solid the numbers are; see [`Tier`].
     pub tier: Tier,
-    /// Live column count (dropped attribute slots are in `dropped_columns`).
+    /// Live column count.
     pub natts: usize,
+    /// What each row has in front of its first column, bytes. A dropped column makes it larger: Postgres keeps the
+    /// slot, so every new row has a null bitmap for all columns there ever were.
+    pub header: u64,
     /// Per-column detail, in current physical order.
     pub columns: Vec<ColumnReport>,
     /// Numbers for the order as written.
@@ -181,10 +184,6 @@ pub struct TableReport {
     /// What the suggested order saves in a typical row, bytes. 0 when nothing is worth an edit, or
     /// when the table is incomplete.
     pub avoidable_bytes_per_row: f64,
-    /// Columns dropped across the migration series. When nonzero, every NEW row still carries
-    /// a null bitmap sized by the original attribute count (Postgres keeps dropped attribute
-    /// slots), and the footprint includes that header cost.
-    pub dropped_columns: usize,
 }
 
 /// One column, as placed in the table's current physical order.
@@ -199,8 +198,6 @@ pub struct ColumnReport {
     pub not_null: bool,
     /// Resolved storage class.
     pub kind: ColumnKind,
-    /// Padding before this column in a typical row, bytes.
-    pub pad_before: f64,
 }
 
 /// Layout numbers for one column order — [`TableReport::current`] and
@@ -208,7 +205,9 @@ pub struct ColumnReport {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[non_exhaustive]
 pub struct OrderStats {
-    /// Padding in a typical row, bytes: between columns, and at the end up to a multiple of 8.
+    /// Padding in front of each column in a typical row, and at the end up to a multiple of 8, bytes.
+    pub gaps: Vec<f64>,
+    /// All of it.
     pub padding: f64,
     /// Whole-row on-disk size, header and padding included, bytes. Known at the exact tier only.
     pub footprint: Option<u64>,
@@ -226,17 +225,18 @@ fn build(table: FoldedTable) -> TableReport {
     // Dropped attributes are stored as NULL in every subsequent row, so the bitmap (sized by
     // the ORIGINAL natts) is unconditionally present; a row without NULLs otherwise starts its
     // data at MAXALIGN(23) = 24.
-    let t_hoff = if table.dropped_count > 0 {
+    let header = if table.dropped_count > 0 {
         layout::null_thoff(kinds.len() + table.dropped_count)
     } else {
         layout::bare_thoff()
     };
-    let walk = layout::walk(kinds.iter().copied(), Offsets::ROW_START);
-    let stats = |padding: u64| {
+    let stats = |order: &[usize]| {
+        let walk = layout::walk(order.iter().map(|&column| kinds[column]), Offsets::ROW_START);
         let data: u64 = kinds.iter().map(ColumnKind::fixed_len).sum();
-        let footprint = (tier == Tier::Exact).then(|| t_hoff + data + padding / SAMPLE_ROWS);
+        let footprint = (tier == Tier::Exact).then(|| header + data + walk.padding / SAMPLE_ROWS);
         OrderStats {
-            padding: per_row(padding),
+            gaps: walk.gaps.into_iter().map(per_row).collect(),
+            padding: per_row(walk.padding),
             footprint,
             rows_per_page: footprint.map(layout::rows_per_page),
         }
@@ -245,21 +245,16 @@ fn build(table: FoldedTable) -> TableReport {
         Tier::Exact | Tier::Estimate => layout::better_order(&kinds, &[], Place::NewTable),
         Tier::Unknown => None,
     };
-    let Reorder { order, saved, .. } = better.unwrap_or_else(|| Reorder {
-        order: (0..kinds.len()).collect(),
-        moves: Vec::new(),
-        saved: 0,
-    });
+    let written: Vec<usize> = (0..kinds.len()).collect();
+    let (order, saved) = better.map_or_else(|| (written.clone(), 0), |better| (better.order, better.saved));
     let columns = table
         .columns
         .iter()
-        .zip(&walk.before)
-        .map(|(c, &padding)| ColumnReport {
+        .map(|c| ColumnReport {
             name: c.display.clone(),
             type_display: c.type_display.clone(),
             not_null: c.not_null,
             kind: c.kind,
-            pad_before: per_row(padding),
         })
         .collect();
     TableReport {
@@ -271,11 +266,11 @@ fn build(table: FoldedTable) -> TableReport {
         incomplete: table.incomplete,
         tier,
         natts: kinds.len(),
+        header,
         columns,
-        current: stats(walk.padding),
-        suggested: stats(walk.padding - saved),
+        current: stats(&written),
+        suggested: stats(&order),
         avoidable_bytes_per_row: per_row(saved),
-        dropped_columns: table.dropped_count,
     }
 }
 
