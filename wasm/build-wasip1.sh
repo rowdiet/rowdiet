@@ -1,6 +1,6 @@
 #!/bin/sh
-# Build rowdiet-wasm (reactor cdylib + smoke bin) for wasm32-wasip1. wasm/README.md has the pinned
-# versions and what to know about the flags. WASI_SDK overrides the default path.
+# Build rowdiet-wasm (a reactor) for wasm32-wasip1. wasm/README.md has the pinned versions and what
+# to know about the flags. WASI_SDK overrides the default path.
 set -eu
 WASI_SDK="${WASI_SDK:-/opt/wasi-sdk-33.0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

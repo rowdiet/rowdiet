@@ -1,19 +1,16 @@
 //! wasip1 reactor module: JSON in, four strings out, behind a minimal C ABI.
 //!
-//! Built as a *reactor* (cdylib, no `_start`): hosts must instantiate through the WASI shim's
-//! `initialize()` path — never `start()` — and call `_initialize` (when exported) before any
-//! `rowdiet_*` export.
+//! Built as a *reactor* (cdylib, no `_start`): a host calls `_initialize` before any `rowdiet_*` export.
 //!
-//! ABI (v1):
+//! ABI (v1), for one call per instance. The module frees nothing, because a new instance costs a host next to
+//! nothing and an instance that gave up is not to be used again:
 //! - `rowdiet_alloc(len) -> ptr` — allocate an input buffer, write UTF-8 JSON into it.
 //! - `rowdiet_lint(ptr, len) -> u64` — analyze; returns `(out_ptr << 32) | out_len` (a wasm32
 //!   contract — pointers are 32-bit there; JS receives a BigInt: `Number(v >> 32n)` /
-//!   `Number(v & 0xffffffffn)`). The input buffer is NOT consumed.
-//! - `rowdiet_free(ptr, len)` — free either buffer: the input (its alloc len) and the output
-//!   (`out_len`).
+//!   `Number(v & 0xffffffffn)`).
 //!
-//! Loader gotchas: re-derive views from `memory.buffer` AFTER `rowdiet_lint` returns
-//! (the parser may grow memory); wrap export calls in try/catch for the shim's `WASIProcExit`.
+//! Loader gotcha: re-derive views from `memory.buffer` AFTER `rowdiet_lint` returns
+//! (the parser may grow memory).
 //!
 //! Input JSON: `{"sources": [{"name": "V1__x.sql", "sql": "..."}], "assume": ["ean13=fixed:8:d"],
 //! "after": "133", "after_setting": "after = {}"}`, where only `sources` is required. `after_setting`
@@ -43,7 +40,7 @@ struct Input {
 
 /// Input and output are those of the crate doc. Every failure (malformed input, a bad assume spec, a
 /// wrong `after`) comes back as `error` and nothing panics, so the ABI needs no separate error channel.
-pub fn lint(input: &str) -> String {
+fn lint(input: &str) -> String {
     match analyze(input) {
         Ok(parts) => parts.join("\0"),
         Err(message) => format!("error\0{}", render::escape_text(&message)),
@@ -86,29 +83,15 @@ fn analyze(input: &str) -> Result<[String; 4], String> {
 }
 
 /// Allocate a zero-filled `len`-byte input buffer for the host to write UTF-8 JSON into.
-/// [`rowdiet_lint`] does not consume it — release it with [`rowdiet_free`] and the same `len`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rowdiet_alloc(len: usize) -> *mut u8 {
     Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>()
 }
 
-/// Callers must pass a pointer previously returned by this module together with the exact length
-/// it was created with (alloc len for inputs, `out_len` for lint outputs).
-#[unsafe(no_mangle)]
-pub extern "C" fn rowdiet_free(ptr: *mut u8, len: usize) {
-    if ptr.is_null() {
-        return;
-    }
-    // Reconstructs the exact boxed slice produced by rowdiet_alloc / rowdiet_lint.
-    unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len))) };
-}
-
-/// Free the returned buffer with `rowdiet_free(out_ptr, out_len)`.
-///
 /// # Safety
 /// `ptr..ptr+len` must be a live, initialized buffer in this module's memory (the ABI
 /// contract); anything else is host error.
-pub unsafe fn lint_raw(ptr: *const u8, len: usize) -> (*mut u8, usize) {
+unsafe fn lint_raw(ptr: *const u8, len: usize) -> (*mut u8, usize) {
     let input = unsafe { std::slice::from_raw_parts(ptr, len) };
     let output = lint(&String::from_utf8_lossy(input)).into_bytes().into_boxed_slice();
     let out_len = output.len();

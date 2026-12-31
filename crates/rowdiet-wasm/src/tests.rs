@@ -103,8 +103,6 @@ fn abi_roundtrip() {
     let (out_ptr, out_len) = unsafe { lint_raw(input_ptr, bytes.len()) };
     let output = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
     assert_eq!(output, lint(INPUT).as_bytes());
-    rowdiet_free(input_ptr, bytes.len());
-    rowdiet_free(out_ptr, out_len);
 }
 
 #[test]
