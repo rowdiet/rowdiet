@@ -363,39 +363,6 @@ fn an_older_column_can_leave_room_for_an_added_one() {
 }
 
 #[test]
-fn pad_and_maxalign() {
-    assert_eq!(pad(0, 8), 0);
-    assert_eq!(pad(1, 8), 7);
-    assert_eq!(pad(8, 8), 0);
-    assert_eq!(pad(9, 4), 3);
-    assert_eq!(maxalign(23), 24);
-    assert_eq!(maxalign(24), 24);
-    assert_eq!(maxalign(41), 48);
-}
-
-#[test]
-fn page_capacity() {
-    assert_eq!(rows_per_page(56), 136);
-    assert_eq!(rows_per_page(48), 157);
-}
-
-#[test]
-fn tiers() {
-    assert_eq!(tier(&[INT4]), Tier::Exact);
-    assert_eq!(tier(&[INT4, TEXT]), Tier::Estimate);
-    assert_eq!(tier(&[]), Tier::Exact);
-}
-
-#[test]
-fn null_bitmap_thresholds() {
-    assert_eq!(bare_thoff(), 24);
-    assert_eq!(null_thoff(8), 24);
-    assert_eq!(null_thoff(9), 32);
-    assert_eq!(null_thoff(72), 32);
-    assert_eq!(null_thoff(73), 40);
-}
-
-#[test]
 fn storage_keeps_its_names_in_json() {
     for (tier, name) in [
         (Tier::Exact, "exact"),

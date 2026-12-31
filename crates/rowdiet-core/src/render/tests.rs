@@ -1,9 +1,6 @@
 use super::*;
+use crate::tests::analyze as check;
 use crate::{Config, SqlSource, analyze_sources};
-
-fn check(name: &str, sql: &str) -> Analysis {
-    analyze_sources(&[SqlSource::new(name, sql)], &Config::default()).unwrap()
-}
 
 #[test]
 fn a_finding_reads_like_an_instruction() {

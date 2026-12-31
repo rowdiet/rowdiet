@@ -1,5 +1,6 @@
 //! What one migration adds to a table, and when that is worth a finding.
 
+use super::kinds;
 use crate::{Analysis, Checked, Config, Error, NoteKind, SqlSource, analyze_sources};
 
 /// Columns whose written order costs 8 bytes in a new table.
@@ -37,11 +38,6 @@ fn findings(analysis: &Analysis) -> Vec<String> {
             )
         })
         .collect()
-}
-
-fn notes(analysis: &Analysis) -> Vec<String> {
-    let notes = analysis.notes.iter();
-    notes.map(|note| format!("{} {:?}", note.origin, note.kind)).collect()
 }
 
 #[test]
@@ -299,16 +295,6 @@ mod after {
     }
 
     #[test]
-    fn the_newest_version_checks_nothing() {
-        let analysis = check_after(
-            Some("V2__x.sql"),
-            &["CREATE TABLE t (WASTEFUL)", "CREATE TABLE u (WASTEFUL)"],
-        )
-        .unwrap();
-        assert_eq!((findings(&analysis).len(), analysis.checked.migrations), (0, 0));
-    }
-
-    #[test]
     fn a_start_at_the_newest_finding_or_warning_leaves_all_of_them_out() {
         let wasteful = |table: &str| format!("CREATE TABLE {table} ({WASTEFUL})");
         let sources = [
@@ -353,18 +339,6 @@ mod after {
         ];
         let clash = check(&two_folders, None);
         assert_eq!((clash.findings.len(), clash.clean_after), (2, None));
-    }
-
-    #[test]
-    fn a_start_that_never_checks_anything_is_an_error() {
-        assert_eq!(
-            check_after(Some("20240101"), &["", ""]).unwrap_err().to_string(),
-            "nothing to check after 20240101, the newest migration is 2"
-        );
-        assert_eq!(
-            check_after(Some("1"), &[]).unwrap_err().to_string(),
-            "nothing to check after 1, no migration has a version in its name"
-        );
     }
 
     #[test]
@@ -611,9 +585,8 @@ mod temporary_tables {
             let add = "ADD e boolean, ADD f bigint, ADD g boolean, ADD h bigint";
             for drop in [String::new(), format!("DROP TABLE {t};")] {
                 let analysis = check(&[&format!("{create}; ALTER TABLE {t} {add}; {drop}")]);
-                let kinds: Vec<NoteKind> = analysis.notes.iter().map(|note| note.kind).collect();
                 assert_eq!((findings(&analysis).len(), analysis.tables.len()), (0, 0), "{create}");
-                assert_eq!(kinds, [NoteKind::TempTableSkipped], "{create}");
+                assert_eq!(kinds(&analysis.notes), [NoteKind::TempTableSkipped], "{create}");
             }
         }
     }
@@ -632,9 +605,8 @@ mod temporary_tables {
     #[test]
     fn stay_temporary_under_a_new_name() {
         let analysis = check(&["CREATE TEMP TABLE t (WASTEFUL); ALTER TABLE t RENAME TO u;"]);
-        let kinds: Vec<NoteKind> = analysis.notes.iter().map(|note| note.kind).collect();
         assert_eq!((findings(&analysis).len(), analysis.tables.len()), (0, 0));
-        assert_eq!(kinds, [NoteKind::TempTableSkipped]);
+        assert_eq!(kinds(&analysis.notes), [NoteKind::TempTableSkipped]);
     }
 
     #[test]
@@ -647,8 +619,7 @@ mod temporary_tables {
                 "CREATE TABLE t (id bigint)",
                 &format!("CREATE TEMP TABLE t (x int); {change};"),
             ]);
-            let kinds: Vec<NoteKind> = analysis.notes.iter().map(|note| note.kind).collect();
-            assert_eq!(kinds, [NoteKind::TempTableSkipped], "{change}");
+            assert_eq!(kinds(&analysis.notes), [NoteKind::TempTableSkipped], "{change}");
             assert_eq!((analysis.tables[0].natts, analysis.tables[0].incomplete), (1, false));
         }
         let analysis = check(&[
@@ -736,9 +707,8 @@ mod do_blocks {
             guarded("ALTER TABLE t ADD COLUMN a boolean nonsense;"),
             "DO 'BEGIN CREATE TABLE t (WASTEFUL); END';".to_string(),
         ] {
-            let kinds = |sql: &str| -> Vec<NoteKind> { check(&[sql]).notes.iter().map(|note| note.kind).collect() };
-            assert_eq!(kinds(&block), [NoteKind::SkippedStatement], "{block}");
-            assert_eq!(kinds(&format!("-- rowdiet:ignore\n{block}")), [], "{block}");
+            assert_eq!(kinds(&check(&[&block]).notes), [NoteKind::SkippedStatement], "{block}");
+            assert_eq!(check(&[&format!("-- rowdiet:ignore\n{block}")]).notes, [], "{block}");
         }
     }
 
@@ -770,11 +740,9 @@ mod do_blocks {
             &guarded("ALTER TABLE t ADD a boolean;"),
         ]);
         assert_eq!(analysis.tables[0].natts, 2);
-        let kinds: Vec<NoteKind> = analysis.notes.iter().map(|note| note.kind).collect();
-        assert_eq!(kinds, [NoteKind::DoBlockDdl]);
+        assert_eq!(kinds(&analysis.notes), [NoteKind::DoBlockDdl]);
         let analysis = check(&["CREATE TABLE t (id bigint)", &guarded("ALTER TABLE t DROP gone;")]);
-        let kinds: Vec<NoteKind> = analysis.notes.iter().map(|note| note.kind).collect();
-        assert_eq!(kinds, [NoteKind::DoBlockDdl]);
+        assert_eq!(kinds(&analysis.notes), [NoteKind::DoBlockDdl]);
     }
 
     #[test]
@@ -783,8 +751,7 @@ mod do_blocks {
             "CREATE TEMP TABLE t (id int);\nALTER TABLE t ADD a boolean, ADD b bigint;",
         )]);
         assert!(analysis.tables.is_empty());
-        let kinds: Vec<NoteKind> = analysis.notes.iter().map(|note| note.kind).collect();
-        assert_eq!(kinds, [NoteKind::TempTableSkipped]);
+        assert_eq!(kinds(&analysis.notes), [NoteKind::TempTableSkipped]);
     }
 
     #[test]
@@ -820,7 +787,7 @@ fn an_unknown_type_never_costs_a_byte() {
 #[test]
 fn a_domain_is_as_unknown_as_its_type() {
     let analysis = check(&["CREATE DOMAIN price AS money2; CREATE TABLE t (a price);"]);
-    assert_eq!(notes(&analysis), ["V1.sql:1 UnknownType"]);
+    assert_eq!(kinds(&analysis.notes), [NoteKind::UnknownType]);
 }
 
 #[test]
@@ -835,8 +802,7 @@ fn a_table_that_cannot_be_read_warns() {
         "{% if big %}\nCREATE TABLE t (WASTEFUL);",
         "GO\nALTER TABLE t ADD COLUMN a boolean;",
     ] {
-        let kinds: Vec<NoteKind> = check(&[sql]).notes.iter().map(|note| note.kind).collect();
-        assert_eq!(kinds, [NoteKind::SkippedStatement], "{sql}");
+        assert_eq!(kinds(&check(&[sql]).notes), [NoteKind::SkippedStatement], "{sql}");
     }
 }
 

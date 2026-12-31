@@ -105,15 +105,23 @@ fn assume_specs_parse() {
             assert_eq!(spec, Ok(("x".to_string(), text(align))));
         }
     }
-    assert!(parse_assume_spec("nope").is_err());
-    assert!(parse_assume_spec("x=fixed:banana:c").is_err());
-    assert!(parse_assume_spec("x=varlena:z").is_err());
+    for length in [1, 32767] {
+        let spec = parse_assume_spec(&format!("x=fixed:{length}:c"));
+        assert_eq!(spec, Ok(("x".to_string(), fixed(length, Align::Char))));
+    }
+    for wrong in [
+        "nope",
+        "x=varlena:z",
+        "x=fixed:banana:c",
+        "x=fixed:0:c",
+        "x=fixed:32768:c",
+    ] {
+        assert!(parse_assume_spec(wrong).is_err(), "{wrong}");
+    }
 }
 
 /// Every builtin entry, asserted against pg_type.dat facts stated independently of the source
-/// table. The catalog is vendored data: a typo in one arm silently mis-models every layout
-/// using that type, and no other test necessarily touches the entry (mutation testing found
-/// exactly that — deleted arms for money/date/interval/… survived the suite).
+/// table: a typo in one arm silently mis-models every layout using that type.
 #[test]
 fn builtin_table_is_pinned_entry_by_entry() {
     let expectations: &[(&str, ColumnKind)] = &[

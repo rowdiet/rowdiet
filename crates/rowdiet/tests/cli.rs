@@ -19,6 +19,13 @@ fn fixtures(sub: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(sub)
 }
 
+fn run_with_stdin(command: &mut Command, sql: &str) -> Output {
+    let piped = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = piped.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(sql.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
 fn stdout(out: &Output) -> &str {
     std::str::from_utf8(&out.stdout).unwrap()
 }
@@ -123,16 +130,8 @@ CREATE TABLE t (a boolean, b bigint, c char(3), d bigint);";
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
-    let mut json = json(&out);
-    for table in json["analysis"]["tables"].as_array_mut().unwrap() {
-        for column in table["columns"].as_array_mut().unwrap() {
-            // Each parser has its own spelling.
-            let type_name = column.as_object_mut().unwrap().remove("type_display");
-            assert!(type_name.unwrap().is_string());
-        }
-    }
     let at = |line: u32| serde_json::json!({ "source": "db/V1_2__x.sql", "line": line });
-    let column = |name: &str, kind: serde_json::Value, not_null: bool, pad_before: f64| serde_json::json!({ "name": name, "kind": kind, "not_null": not_null, "pad_before": pad_before });
+    let column = |name: &str, type_name: &str, kind: serde_json::Value, not_null: bool, pad_before: f64| serde_json::json!({ "name": name, "type_display": type_name, "kind": kind, "not_null": not_null, "pad_before": pad_before });
     let padding = |bytes: f64| serde_json::json!({ "padding": bytes, "footprint": null, "rows_per_page": null });
     let bigint = serde_json::json!({ "fixed": { "len": 8, "align": "double" } });
     let expected = serde_json::json!({
@@ -159,9 +158,9 @@ CREATE TABLE t (a boolean, b bigint, c char(3), d bigint);";
                     "tier": "estimate",
                     "natts": 3,
                     "columns": [
-                        column("id", serde_json::json!({ "fixed": { "len": 16, "align": "char" } }), true, 0.0),
-                        column("at", bigint.clone(), true, 0.0),
-                        column("x", serde_json::json!({ "varlena": { "align": "double", "usual_len": null } }), false, 0.0),
+                        column("id", "uuid", serde_json::json!({ "fixed": { "len": 16, "align": "char" } }), true, 0.0),
+                        column("at", "timestamptz", bigint.clone(), true, 0.0),
+                        column("x", "wat_type", serde_json::json!({ "varlena": { "align": "double", "usual_len": null } }), false, 0.0),
                     ],
                     "dropped_columns": 0,
                     "current": padding(3.5),
@@ -178,10 +177,10 @@ CREATE TABLE t (a boolean, b bigint, c char(3), d bigint);";
                     "tier": "estimate",
                     "natts": 4,
                     "columns": [
-                        column("a", serde_json::json!({ "fixed": { "len": 1, "align": "char" } }), false, 0.0),
-                        column("b", bigint.clone(), false, 7.0),
-                        column("c", serde_json::json!({ "varlena": { "align": "int", "usual_len": 4 } }), false, 0.0),
-                        column("d", bigint, false, 4.0),
+                        column("a", "bool", serde_json::json!({ "fixed": { "len": 1, "align": "char" } }), false, 0.0),
+                        column("b", "int8", bigint.clone(), false, 7.0),
+                        column("c", "bpchar(3)", serde_json::json!({ "varlena": { "align": "int", "usual_len": 4 } }), false, 0.0),
+                        column("d", "int8", bigint, false, 4.0),
                     ],
                     "dropped_columns": 0,
                     "current": padding(11.0),
@@ -197,7 +196,7 @@ CREATE TABLE t (a boolean, b bigint, c char(3), d bigint);";
             }],
         },
     });
-    assert_eq!(json, expected);
+    assert_eq!(json(&out), expected);
 }
 
 mod github_actions {
@@ -279,17 +278,10 @@ mod github_actions {
 
     #[test]
     fn stdin_next_to_a_folder_keeps_its_name() {
-        let mut child = in_actions()
-            .env("GITHUB_WORKSPACE", fixtures("").parent().unwrap())
-            .current_dir(fixtures(""))
-            .args(["-", "wasteful"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let sql = b"CREATE TABLE t (a int, b bigint, c int, d bigint);";
-        child.stdin.take().unwrap().write_all(sql).unwrap();
-        let out = child.wait_with_output().unwrap();
+        let mut command = in_actions();
+        command.env("GITHUB_WORKSPACE", fixtures("").parent().unwrap());
+        command.current_dir(fixtures("")).args(["-", "wasteful"]);
+        let out = run_with_stdin(&mut command, "CREATE TABLE t (a int, b bigint, c int, d bigint);");
         for file in ["<stdin>", "fixtures/wasteful/V1__init.sql"] {
             let annotation = format!("::error file={file},line=1,");
             assert!(stdout(&out).contains(&annotation), "{}", stdout(&out));
@@ -321,19 +313,8 @@ mod github_actions {
 
 #[test]
 fn stdin_source() {
-    let mut child = bin()
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(b"CREATE TABLE t (a int, b bigint, c int, d bigint);")
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    let sql = "CREATE TABLE t (a int, b bigint, c int, d bigint);";
+    let out = run_with_stdin(bin().arg("-"), sql);
     assert_eq!(out.status.code(), Some(1));
     assert!(
         stdout(&out).starts_with("<stdin>:1: t wastes about 8 bytes per row\n"),

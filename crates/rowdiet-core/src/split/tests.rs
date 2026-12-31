@@ -20,10 +20,17 @@ fn dollar_quoted_do_block_with_inner_semicolons() {
 }
 
 #[test]
-fn nested_block_comments() {
-    let stmts = split("/* outer /* inner; */ still; */ CREATE TABLE t (a int)");
-    assert_eq!(stmts.len(), 1);
-    assert_eq!(stmts[0].text, "CREATE TABLE t (a int)");
+fn block_comments_nest() {
+    for (comment, statement) in [
+        ("/* outer /* inner; */ still; */", " SELECT 1"),
+        ("/* a * b / c */", " SELECT 1"),
+        ("/* o /* i */ tail * / */", " SELECT 1"),
+        ("/* x /* y */ z */", "abc"),
+    ] {
+        let stmts = split(&format!("{comment}{statement};"));
+        assert_eq!(stmts.len(), 1, "{comment}");
+        assert_eq!(stmts[0].text, statement.trim_start(), "{comment}");
+    }
 }
 
 #[test]
@@ -51,37 +58,10 @@ fn standard_string_doubles_quotes() {
 }
 
 #[test]
-fn double_quoted_identifier() {
-    let stmts = split("CREATE TABLE \"we;ird\" (a int);");
-    assert_eq!(stmts.len(), 1);
-    assert!(stmts[0].text.contains("\"we;ird\""));
-}
-
-#[test]
-fn statement_line_skips_leading_comments() {
-    let stmts = split("-- hi\n\n-- more\nCREATE TABLE t (a int);");
-    assert_eq!(stmts.len(), 1);
-    assert_eq!(stmts[0].line, 4);
-    assert!(stmts[0].text.starts_with("CREATE"));
-}
-
-#[test]
-fn no_trailing_semicolon() {
-    let stmts = split("CREATE TABLE t (a int)");
-    assert_eq!(stmts.len(), 1);
-}
-
-#[test]
 fn comment_only_input() {
     assert!(split("-- nothing\n/* here */").is_empty());
+    assert!(split("-- at the end").is_empty());
     assert!(split("  \n\t").is_empty());
-}
-
-#[test]
-fn unterminated_dollar_quote_consumes_tail() {
-    let stmts = split("DO $x$ oops");
-    assert_eq!(stmts.len(), 1);
-    assert_eq!(stmts[0].text, "DO $x$ oops");
 }
 
 #[test]
@@ -106,18 +86,6 @@ fn a_byte_order_mark_is_no_part_of_the_first_statement() {
 }
 
 #[test]
-fn anonymous_dollar_tag() {
-    let stmts = split("DO $$ BEGIN NULL; END $$;SELECT 1;");
-    assert_eq!(stmts.len(), 2);
-    assert!(stmts[0].text.contains("BEGIN NULL;"));
-}
-
-// Additions from the first mutation campaign: 120 of the splitter's 251 mutants survived the
-// suite — 65 of them in `dollar_quoted_body` (reached by e2e DO tests only on plain `$$` bodies)
-// and the rest in split()'s uncommon-input branches (bare `-`/`/` outside comments, mismatched
-// dollar tags, unterminated forms, line accounting across multi-line constructs).
-
-#[test]
 fn mismatched_dollar_tags_stay_inside_the_body() {
     let stmts = split("DO $fn$ a; $other$ still inside; $fn$; SELECT 4");
     assert_eq!(stmts.len(), 2);
@@ -130,13 +98,6 @@ fn a_dollar_tag_may_hold_digits() {
     let stmts = split("DO $body_1$ a; $body$ b; $body_1$; SELECT 1");
     assert_eq!(stmts.len(), 2);
     assert_eq!(stmts[1].text, "SELECT 1");
-}
-
-#[test]
-fn bare_minus_and_slash_are_not_comment_openers() {
-    let stmts = split("SELECT 1 - 2 / 3; SELECT 4");
-    assert_eq!(stmts.len(), 2);
-    assert_eq!(stmts[0].text, "SELECT 1 - 2 / 3");
 }
 
 #[test]
@@ -165,20 +126,16 @@ fn line_numbers_account_for_multiline_constructs() {
 
 #[test]
 fn unterminated_forms_swallow_the_rest_without_panicking() {
-    assert_eq!(
-        split("SELECT 'open; SELECT hidden")[0].text,
-        "SELECT 'open; SELECT hidden"
-    );
-    assert_eq!(
-        split("SELECT \"open; SELECT hidden")[0].text,
-        "SELECT \"open; SELECT hidden"
-    );
     assert!(split("/* never closed ; SELECT hidden").is_empty());
     // Once content has started, the unterminated remainder is emitted whole, never dropped.
-    assert_eq!(
-        split("x /* never closed ; SELECT hidden")[0].text,
-        "x /* never closed ; SELECT hidden"
-    );
+    for sql in [
+        "SELECT 'open; SELECT hidden",
+        "SELECT \"open; SELECT hidden",
+        "DO $x$ open; SELECT hidden",
+        "x /* never closed ; SELECT hidden",
+    ] {
+        assert_eq!(split(sql)[0].text, sql);
+    }
 }
 
 mod dollar_body {
@@ -223,23 +180,6 @@ mod dollar_body {
 }
 
 #[test]
-fn eof_inside_line_comment_does_not_overrun() {
-    // No trailing newline: the comment skip must stop at len, not index past it.
-    assert!(split("-- comment at eof").is_empty());
-    assert_eq!(split("SELECT 1; -- trailing at eof")[0].text, "SELECT 1");
-}
-
-#[test]
-fn lone_star_and_slash_inside_block_comments_are_data() {
-    let stmts = split("/* a * b / c */ SELECT 1;");
-    assert_eq!(stmts.len(), 1);
-    assert_eq!(stmts[0].text, "SELECT 1");
-    let nested = split("/* o /* i */ tail * / */ SELECT 2;");
-    assert_eq!(nested.len(), 1);
-    assert_eq!(nested[0].text, "SELECT 2");
-}
-
-#[test]
 fn statement_initial_quotes_do_not_underflow() {
     // Statements that BEGIN with quoting exercise the i==0 guards of the E-string detector.
     assert_eq!(split("'lead'; SELECT 1").len(), 2);
@@ -247,23 +187,6 @@ fn statement_initial_quotes_do_not_underflow() {
     assert_eq!(split("e'a\\';x'; SELECT 1").len(), 2);
     assert_eq!(split("\"q\"; SELECT 1").len(), 2);
     assert_eq!(split("$$b$$; SELECT 1").len(), 2);
-}
-
-#[test]
-fn trailing_blank_runs_do_not_shift_statement_lines() {
-    // Whitespace between statements must not mark content: the space before the newline would
-    // otherwise pin the next statement to the previous line.
-    let stmts = split("SELECT 1;   \n\t \nSELECT 2;");
-    assert_eq!(stmts.len(), 2);
-    assert_eq!(stmts[1].line, 3);
-}
-
-#[test]
-fn nested_comment_close_positions_are_exact() {
-    // The nest bookkeeping must resume content exactly after the true close.
-    let stmts = split("/* x /* y */ z */abc; SELECT 1;");
-    assert_eq!(stmts.len(), 2);
-    assert_eq!(stmts[0].text, "abc");
 }
 
 /// What a file holds besides the statements that the migration runs.

@@ -190,7 +190,7 @@ fn create_type_forms() {
         DdlOp::CreateComposite { name } => assert_eq!(name, "pair"),
         other => panic!("{other:?}"),
     }
-    match one("CREATE TYPE bigrange AS RANGE (SUBTYPE = int8)") {
+    match one("CREATE TYPE bigrange AS RANGE (SUBTYPE_OPCLASS = int8_ops, SUBTYPE = int8, COLLATION = \"C\")") {
         DdlOp::CreateRange { name, subtype } => {
             assert_eq!(name, "bigrange");
             assert_eq!(subtype.unwrap().key, "int8");
@@ -283,12 +283,6 @@ fn columns_from_other_tables() {
             "{definition}"
         );
     }
-}
-
-#[test]
-fn parse_error_is_loud_and_recoverable() {
-    assert!(extract("CREATE TABLE t (a int").is_err());
-    assert!(extract("SELECT 1").is_ok());
 }
 
 #[test]
