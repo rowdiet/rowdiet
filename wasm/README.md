@@ -1,15 +1,13 @@
 # wasip1 build recipe: libpg_query in a Rust-linked wasm module
 
-Proven end-to-end: the module built with this recipe runs under wasmtime 47 and Node's WASI,
-including PostgreSQL's sigsetjmp error path. Each flag below was added to fix a concrete build
-failure.
+The module built with this recipe runs in browsers and on the JVM, including PostgreSQL's
+sigsetjmp error path. Each flag in `build-wasip1.sh` was added to fix a concrete build failure.
 
 ## Pins
 
 - `wasi-sdk` **33.0** (tarball install; arm64-macos proven — pin per-platform tarballs in CI)
 - `pg_query` **= 6.1.1** (PG17 grammar; version-locked to the claimed PG major)
 - Rust **stable** (1.96 proven), target `wasm32-wasip1` (`rustup target add wasm32-wasip1`)
-- wasmtime 47 for native smoke runs; `@bjorn3/browser_wasi_shim` 0.4.2 for the page
 
 ## Stub headers (`stub-include/`)
 
@@ -24,59 +22,33 @@ libpg_query only needs declarations (or, for `setjmp.h`, a name mapping):
 
 ## The build
 
-`./wasm/build-wasip1.sh` runs everything below against the pinned SDK (override with `WASI_SDK`)
-using the size-tuned `wasm` cargo profile; smoke-run the result with
-`echo '{"sources":[...]}' | wasmtime run target/wasm32-wasip1/wasm/rowdiet-smoke.wasm`.
-The reactor cdylib (`rowdiet_wasm.wasm`) must be instantiated through the WASI shim's
-`initialize()` path — never `start()` — with `_initialize` called before any `rowdiet_*` export.
-
-```sh
-WASI_SDK=/path/to/wasi-sdk-33.0
-CC_wasm32_wasip1="$WASI_SDK/bin/clang" \
-AR_wasm32_wasip1="$WASI_SDK/bin/llvm-ar" \
-CFLAGS_wasm32_wasip1="--sysroot=$WASI_SDK/share/wasi-sysroot -isystem $(pwd)/wasm/stub-include \
-  -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_MMAN \
-  -D_WASI_EMULATED_GETPID -DEHOSTDOWN=200 \
-  -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false" \
-BINDGEN_EXTRA_CLANG_ARGS_wasm32_wasip1="--sysroot=$WASI_SDK/share/wasi-sysroot \
-  -isystem $(pwd)/wasm/stub-include -fvisibility=default" \
-RUSTFLAGS="-C link-arg=-L$WASI_SDK/share/wasi-sysroot/lib/wasm32-wasip1 -C link-arg=-lsetjmp \
-  -C link-arg=-lwasi-emulated-signal -C link-arg=-lwasi-emulated-process-clocks \
-  -C link-arg=-lwasi-emulated-mman -C link-arg=-lwasi-emulated-getpid" \
-  cargo build --release --target wasm32-wasip1 -p rowdiet-wasm --features pg-exact
-```
+`./wasm/build-wasip1.sh` builds with the pinned SDK (override with `WASI_SDK`) and the size-tuned
+`wasm` cargo profile; smoke-run the result with `echo '{"sources":[...]}' | node wasm/smoke.mjs`.
 
 Gotchas:
 
-- `pg_query`'s build.rs does **not** rerun on env-var changes — after editing flags, delete
-  `target/wasm32-wasip1/release/{build,.fingerprint}/pg_query-*`.
+- `pg_query`'s build.rs does **not** rerun when only `BINDGEN_EXTRA_CLANG_ARGS` changes; run
+  `cargo clean -p pg_query --profile wasm --target wasm32-wasip1` after that.
 - `-fvisibility=default` is required for bindgen to see the symbols.
 - EH encoding is **exnref** (`-wasm-use-legacy-eh=false`): all major browsers since 2025 and
   current wasmtime/V8. For an older browser floor, rebuild with legacy EH.
-- Measured size ballpark: ~2.2 MB raw / ~390 KB gzip.
+- Measured size: 1.8 MB, 443 KB with gzip.
 
-## Browser loader contract
+## Loader contract
 
-- Pin `@bjorn3/browser_wasi_shim@0.4.2` (the latest release at the time of writing).
-- Instantiate the reactor with `wasi.initialize(instance)`, never `wasi.start()` (throws on a
-  reactor). The shim's README documents only the start() flow — do not follow it here.
-  `initialize()` is mandatory even without an `_initialize` export (it records the instance every
-  syscall dereferences); this build's wasi-sdk link does export `_initialize`, and the shim calls
-  it when present.
-- `rowdiet_lint` returns a packed u64 — JS: `Number(v >> 32n)` / `Number(v & 0xffffffffn)`.
-- `memory.grow` invalidates views: build a fresh `Uint8Array(memory.buffer)` AFTER each
-  `rowdiet_lint` call, before slicing the output. A cached view is the classic loader bug here.
-- Wrap export calls in try/catch: aborts surface as the shim's `WASIProcExit` exception
-  (`initialize()` and direct calls do not catch it; only `start()` would).
-- go-pgquery is ABI-*shape* precedent only: its shipped module targets wazero/wasix (host-side
-  setjmp snapshots, no wasm-EH) and is not browser-runnable. This repo's wasi-sdk-33 + wasm-EH
-  build is the browser-correct one.
-- libpg_query init: no explicit init export needed single-threaded — lazy init inside the parse
-  call covered the wasmtime smoke run; revisit only for exotic multi-instance hosts.
+- The module imports nine functions of WASI preview 1. It has no files, no input and no environment, so each
+  of them takes a loader a few lines at most: see `loader.js` of the website. The JVM library takes the
+  functions of Endive.
+- It is a reactor: call `_initialize` before any `rowdiet_*` export.
+- Use an instance for one call. The module frees nothing.
+- `rowdiet_lint` returns a packed u64. In JavaScript: `Number(v >> 32n)` and `Number(v & 0xffffffffn)`.
+- The memory can grow during a call, which invalidates views: make a fresh `Uint8Array(memory.buffer)`
+  after `rowdiet_lint`, before you read the output.
+- The parser gives up with a call of `proc_exit`, and an overflow of the stack is an exception of the host.
+  Catch both.
 
 ## Runtime shape
 
-Reactor-style library module, not a bin: `#[unsafe(no_mangle)] extern "C" fn rowdiet_lint(ptr, len) ->
-u64` (packed pointer+length, described above) with JSON in/out plus exported alloc/free (go-pgquery precedent). The browser loads it via
-`browser_wasi_shim`; a ~100-line hand-rolled JS loader replaces wasm-bindgen, which supports
-only `wasm32-unknown-unknown` — the target libpg_query cannot build for.
+A library and not a program: `rowdiet_alloc(len) -> ptr` and `rowdiet_lint(ptr, len) -> u64`, with JSON in and text
+out, as `crates/rowdiet-wasm/src/lib.rs` describes. The loaders are written by hand, because wasm-bindgen supports
+only `wasm32-unknown-unknown`, for which libpg_query cannot be built.

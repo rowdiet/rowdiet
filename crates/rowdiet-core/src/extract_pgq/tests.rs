@@ -6,11 +6,15 @@ fn one(sql: &str) -> DdlOp {
     ops.into_iter().next().unwrap()
 }
 
-fn create_columns(sql: &str) -> Vec<RawColumn> {
+fn create(sql: &str) -> CreateTable {
     match one(sql) {
-        DdlOp::CreateTable { columns, .. } => columns,
+        DdlOp::CreateTable(table) => table,
         other => panic!("expected CreateTable, got {other:?}"),
     }
+}
+
+fn create_columns(sql: &str) -> Vec<RawColumn> {
+    create(sql).columns
 }
 
 fn col_type(coldef: &str) -> TypeRef {
@@ -56,6 +60,7 @@ fn plain_names_stay_unqualified() {
     assert_eq!(col_type("citext").key, "citext");
     assert_eq!(col_type("vector(768)").key, "vector");
     assert_eq!(col_type("my_schema.status_enum").key, "status_enum");
+    assert_eq!(col_type("my_schema.status_enum").display, "my_schema.status_enum");
     assert_eq!(col_type("pg_catalog.text").key, "text");
 }
 
@@ -78,43 +83,55 @@ fn char_semantics() {
 
 #[test]
 fn arrays_including_the_keyword_form() {
-    let a = col_type("int[]");
-    assert_eq!((a.key.as_str(), a.dims), ("int4", 1));
-    let b = col_type("double precision[][]");
-    assert_eq!((b.key.as_str(), b.dims), ("float8", 2));
-    let kw = col_type("integer ARRAY");
-    assert_eq!((kw.key.as_str(), kw.dims), ("int4", 1));
-    let kwb = col_type("text ARRAY[4]");
-    assert_eq!((kwb.key.as_str(), kwb.dims), ("text", 1));
+    for (sql, key, display) in [
+        ("int[]", "int4", "int4[]"),
+        ("double precision[][]", "float8", "float8[][]"),
+        ("integer ARRAY", "int4", "int4[]"),
+        ("text ARRAY[4]", "text", "text[]"),
+    ] {
+        let array = col_type(sql);
+        assert!(array.is_array, "{sql}");
+        assert_eq!((array.key.as_str(), array.display.as_str()), (key, display));
+    }
+}
+
+#[test]
+fn types_print_as_sql_writes_them() {
+    for sql in ["wat", "\"MyType\"", "app.\"Mood\"(3)", "wat[]"] {
+        assert_eq!(col_type(sql).display, sql);
+    }
+    assert_eq!(col_type("bigint").display, "int8");
 }
 
 #[test]
 fn not_null_detection() {
     let cols = create_columns(
-        "CREATE TABLE t (a int NOT NULL, b int, c uuid PRIMARY KEY, d int GENERATED ALWAYS AS IDENTITY)",
+        "CREATE TABLE t (a int NOT NULL, b int, c uuid PRIMARY KEY, d int GENERATED ALWAYS AS IDENTITY, e int CHECK (e > 0))",
     );
     let nn: Vec<bool> = cols.iter().map(|c| c.not_null).collect();
-    assert_eq!(nn, vec![true, false, true, true]);
+    assert_eq!(nn, vec![true, false, true, true, false]);
+    for serial in ["smallserial", "serial2", "serial", "serial4", "bigserial", "serial8"] {
+        assert!(
+            create_columns(&format!("CREATE TABLE t (id {serial})"))[0].not_null,
+            "{serial}"
+        );
+    }
 }
 
 #[test]
 fn table_level_primary_key() {
-    match one("CREATE TABLE t3 (a int, b int, PRIMARY KEY (a, b))") {
-        DdlOp::CreateTable { pk_columns, .. } => assert_eq!(pk_columns, vec!["a", "b"]),
-        other => panic!("{other:?}"),
-    }
+    let columns = create_columns("CREATE TABLE t3 (a int, b int, c int UNIQUE, PRIMARY KEY (a, b), UNIQUE (c))");
+    let nn: Vec<bool> = columns.iter().map(|c| c.not_null).collect();
+    assert_eq!(nn, vec![true, true, false]);
 }
 
 #[test]
 fn identifier_folding() {
-    match one("CREATE TABLE \"my schema\".\"My Table\" (\"select\" int, UnQuoted int)") {
-        DdlOp::CreateTable { name, columns, .. } => {
-            assert_eq!(name.key, "my schema.My Table");
-            assert_eq!(columns[0].key, "select");
-            assert_eq!(columns[1].key, "unquoted");
-        }
-        other => panic!("{other:?}"),
-    }
+    let CreateTable { name, columns, .. } =
+        create("CREATE TABLE \"my schema\".\"My Table\" (\"select\" int, UnQuoted int)");
+    assert_eq!(name.key, "my schema.My Table");
+    assert_eq!(columns[0].key, "select");
+    assert_eq!(columns[1].key, "unquoted");
 }
 
 #[test]
@@ -132,8 +149,8 @@ fn alter_forms() {
     let drops = extract("ALTER TABLE t DROP COLUMN a, DROP COLUMN b").unwrap();
     let dropped: Vec<String> = drops
         .into_iter()
-        .flat_map(|op| match op {
-            DdlOp::DropColumns { columns, .. } => columns,
+        .map(|op| match op {
+            DdlOp::DropColumn { column, .. } => column,
             other => panic!("{other:?}"),
         })
         .collect();
@@ -150,9 +167,11 @@ fn alter_forms() {
         DdlOp::SetColumnType { type_ref, .. } => assert_eq!(type_ref.key, "int8"),
         other => panic!("{other:?}"),
     }
-    match one("ALTER TABLE t ALTER COLUMN c SET NOT NULL") {
-        DdlOp::SetNotNull { value, .. } => assert!(value),
-        other => panic!("{other:?}"),
+    for (action, expected) in [("SET", true), ("DROP", false)] {
+        match one(&format!("ALTER TABLE t ALTER COLUMN c {action} NOT NULL")) {
+            DdlOp::SetNotNull { value, .. } => assert_eq!(value, expected),
+            other => panic!("{other:?}"),
+        }
     }
     match one("ALTER TABLE t ADD PRIMARY KEY (a)") {
         DdlOp::SetNotNull { column, value, .. } => {
@@ -166,104 +185,118 @@ fn alter_forms() {
 #[test]
 fn create_type_forms() {
     match one("CREATE TYPE status AS ENUM ('a', 'b')") {
-        DdlOp::CreateEnum { name } => assert_eq!(name.key, "status"),
+        DdlOp::CreateEnum { name } => assert_eq!(name, "status"),
         other => panic!("{other:?}"),
     }
     match one("CREATE TYPE pair AS (x int, y int)") {
-        DdlOp::CreateComposite { name } => assert_eq!(name.key, "pair"),
+        DdlOp::CreateComposite { name } => assert_eq!(name, "pair"),
         other => panic!("{other:?}"),
     }
-    match one("CREATE TYPE bigrange AS RANGE (SUBTYPE = int8)") {
+    match one("CREATE TYPE bigrange AS RANGE (SUBTYPE_OPCLASS = int8_ops, SUBTYPE = int8, COLLATION = \"C\")") {
         DdlOp::CreateRange { name, subtype } => {
-            assert_eq!(name.key, "bigrange");
+            assert_eq!(name, "bigrange");
             assert_eq!(subtype.unwrap().key, "int8");
         }
         other => panic!("{other:?}"),
     }
     match one("CREATE DOMAIN us_postal_code AS varchar(10)") {
         DdlOp::CreateDomain { name, base } => {
-            assert_eq!(name.key, "us_postal_code");
+            assert_eq!(name, "us_postal_code");
             assert_eq!((base.key.as_str(), base.char_len), ("varchar", Some(10)));
         }
         other => panic!("{other:?}"),
     }
+    for kind in ["TYPE", "DOMAIN"] {
+        match one(&format!("ALTER {kind} old RENAME TO new")) {
+            DdlOp::RenameType { name, new } => assert_eq!((name.as_str(), new.as_str()), ("old", "new")),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_schema_can_come_with_its_tables() {
+    let sql = "CREATE SCHEMA app CREATE TABLE t (a int) CREATE VIEW v AS SELECT 1 CREATE TABLE app.u (LIKE t, LIKE v)";
+    let tables: Vec<(String, bool)> = extract(sql)
+        .unwrap()
+        .into_iter()
+        .map(|op| match op {
+            DdlOp::CreateTable(table) => (table.name.key, table.incomplete_columns),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(tables, [("app.t".to_string(), false), ("app.u".to_string(), true)]);
 }
 
 #[test]
 fn drops() {
-    match one("DROP TABLE IF EXISTS a, s.b CASCADE") {
-        DdlOp::DropTables { names, if_exists } => {
-            assert!(if_exists);
-            assert_eq!(
-                names.iter().map(|n| n.key.as_str()).collect::<Vec<_>>(),
-                vec!["a", "s.b"]
-            );
-        }
-        other => panic!("{other:?}"),
-    }
-    match one("DROP TYPE status") {
-        DdlOp::DropTypes { names } => assert_eq!(names[0].key, "status"),
-        other => panic!("{other:?}"),
+    let table = |key: &str| DdlOp::DropTable {
+        name: RawName {
+            display: key.to_string(),
+            key: key.to_string(),
+        },
+        if_exists: true,
+    };
+    let dropped = extract("DROP TABLE IF EXISTS a, s.b CASCADE").unwrap();
+    assert_eq!(dropped, [table("a"), table("s.b")]);
+    let types = extract("DROP TYPE status, app.mood").unwrap();
+    let dropped = |name: &str| DdlOp::DropType { name: name.to_string() };
+    assert_eq!(types, [dropped("status"), dropped("mood")]);
+}
+
+#[test]
+fn statements_with_less_common_parts() {
+    assert_eq!(extract("DO $$ BEGIN NULL; END $$").unwrap(), []);
+    let unlogged = create("CREATE UNLOGGED TABLE ul (a int)");
+    assert_eq!((unlogged.name.key.as_str(), unlogged.columns.len()), ("ul", 1));
+    assert!(create("CREATE TABLE snap AS SELECT 1 AS one").is_ctas);
+    assert_eq!(extract("CREATE MATERIALIZED VIEW snap AS SELECT 1 AS one").unwrap(), []);
+    assert_eq!(extract("ALTER VIEW v RENAME COLUMN a TO b").unwrap(), []);
+}
+
+#[test]
+fn columns_from_other_tables() {
+    let copies = |sql: &str| {
+        let table = create(sql);
+        (table.copy_of.map(|name| name.key), table.incomplete_columns)
+    };
+    for (definition, copy) in [
+        ("(LIKE events INCLUDING ALL)", (Some("events"), false)),
+        (
+            "PARTITION OF events FOR VALUES FROM (1) TO (2)",
+            (Some("events"), false),
+        ),
+        (
+            "PARTITION OF events (id WITH OPTIONS NOT NULL) DEFAULT",
+            (Some("events"), false),
+        ),
+        ("(id int)", (None, false)),
+        ("(LIKE events, id int)", (None, true)),
+        ("(id int, LIKE events)", (None, true)),
+        ("(LIKE events, LIKE others)", (None, true)),
+        ("() INHERITS (events)", (None, true)),
+        ("(LIKE events) INHERITS (others)", (Some("events"), true)),
+        ("OF event_type", (None, true)),
+    ] {
+        let (source, incomplete) = copy;
+        let expected = (source.map(str::to_string), incomplete);
+        assert_eq!(
+            copies(&format!("CREATE TABLE t {definition}")),
+            expected,
+            "{definition}"
+        );
     }
 }
 
 #[test]
-fn sqlparser_gaps_parse_natively_here() {
-    assert_eq!(extract("DO $$ BEGIN NULL; END $$").unwrap(), vec![DdlOp::Irrelevant]);
-    match one("CREATE UNLOGGED TABLE ul (a int)") {
-        DdlOp::CreateTable { name, columns, .. } => {
-            assert_eq!(name.key, "ul");
-            assert_eq!(columns.len(), 1);
-        }
-        other => panic!("{other:?}"),
-    }
-    match one("CREATE TABLE t2 (LIKE t1 INCLUDING ALL)") {
-        DdlOp::CreateTable {
-            like_source, columns, ..
-        } => {
-            // The source name is captured (so the fold can expand it); INCLUDING options are
-            // layout-inert and dropped.
-            assert_eq!(like_source.unwrap().key, "t1");
-            assert!(columns.is_empty());
-        }
-        other => panic!("{other:?}"),
-    }
-}
-
-#[test]
-fn ctas_and_partition_children() {
-    match one("CREATE TABLE snap AS SELECT 1 AS one") {
-        DdlOp::CreateTable { is_ctas, .. } => assert!(is_ctas),
-        other => panic!("{other:?}"),
-    }
-    match one("CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')") {
-        DdlOp::CreateTable {
-            incomplete_columns,
-            temporary: false,
-            partition_of,
-            ..
-        } => {
-            assert!(!incomplete_columns);
-            assert_eq!(partition_of.unwrap().key, "events");
-        }
-        other => panic!("{other:?}"),
-    }
-    match one("CREATE TABLE kid () INHERITS (folks)") {
-        DdlOp::CreateTable {
-            incomplete_columns,
-            temporary: false,
-            partition_of,
-            ..
-        } => {
-            assert!(incomplete_columns);
-            assert!(partition_of.is_none());
-        }
-        other => panic!("{other:?}"),
-    }
-}
-
-#[test]
-fn parse_error_is_loud_and_recoverable() {
-    assert!(extract("CREATE TABLE t (a int").is_err());
-    assert!(extract("SELECT 1").is_ok());
+fn nested_queries_have_a_limit() {
+    let unions = |count: usize| {
+        extract(&format!(
+            "CREATE TABLE t AS SELECT 1{}",
+            " UNION ALL SELECT 1".repeat(count)
+        ))
+    };
+    assert!(unions(10).is_ok());
+    assert_eq!(unions(200).unwrap_err(), "it is nested too deeply");
+    assert!(extract("CREATE TABLE t (a int,)").unwrap_err().contains("syntax error"));
 }

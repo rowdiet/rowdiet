@@ -3,8 +3,8 @@
 //! Postgres stores a row's columns in definition order, padding each value to its type's
 //! alignment boundary — a bad order wastes bytes on every row, and the order is only cheap to fix
 //! *before* the migration is applied. rowdiet parses `CREATE TABLE` / `ALTER TABLE` statements
-//! (no database needed), folds them across a migration series in version order, and reports
-//! wasted bytes per row plus a suggested column order.
+//! (no database needed), folds them across a migration series in version order, and says for each
+//! migration which columns to move.
 //!
 //! ```
 //! use rowdiet_core::{analyze_sources, Config, SqlSource};
@@ -12,47 +12,67 @@
 //!     "V1__init.sql",
 //!     "CREATE TABLE m (a int NOT NULL, b bigint NOT NULL, c int NOT NULL, d bigint NOT NULL);",
 //! );
-//! let analysis = analyze_sources(&[migration], &Config::default());
-//! let table = &analysis.tables[0];
-//! assert_eq!(table.current.footprint, Some(56));
-//! assert_eq!(table.suggested.footprint, Some(48));
-//! assert_eq!(table.avoidable_bytes_per_row, 8);
-//! assert_eq!(analysis.worst_avoidable(), 8);
+//! let analysis = analyze_sources(&[migration], &Config::default())?;
+//! let finding = &analysis.findings[0];
+//! assert_eq!(finding.bytes_per_row, 8.0);
+//! assert_eq!(finding.order, ["a", "c", "b", "d"]);
+//! assert!(analysis.to_string().starts_with(
+//!     "V1__init.sql:1: m wastes about 8 bytes per row\n    fix: move c above b\n"
+//! ));
+//! # Ok::<(), rowdiet_core::Error>(())
 //! ```
 
-pub mod baseline;
-pub mod catalog;
-pub mod extract;
-#[cfg(feature = "pg-exact")]
-pub mod extract_pgq;
-pub mod fold;
-#[cfg(feature = "fs")]
+mod catalog;
+mod extract;
+mod extract_pgq;
+mod fold;
 pub mod fs;
-pub mod layout;
-pub mod report;
-pub mod split;
-pub mod version;
+mod layout;
+pub mod render;
+mod report;
+mod series;
+mod split;
+mod version;
 
-pub use baseline::{Baseline, BaselineEntry, GateOutcome, TableVerdict};
-pub use catalog::AssumedKind;
+pub use catalog::parse_assume_spec;
 pub use fold::{Note, NoteKind, Origin};
 pub use layout::{Align, ColumnKind, Tier};
-pub use report::{Analysis, ColumnReport, OrderStats, TableReport};
+pub use report::{Analysis, Checked, ColumnReport, Finding, OrderStats, TableReport};
+pub use version::Version;
 
+use series::Series;
 use std::collections::BTreeMap;
 
-/// Analysis configuration, shared by every entry point. `Config::default()` assumes nothing.
-#[derive(Debug, Clone, Default)]
-pub struct Config {
-    /// Storage assumptions for type names the analyzer cannot resolve from DDL (extension types).
-    pub assume: BTreeMap<String, AssumedKind>,
+/// Why a check cannot run, or what is wrong with a setting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error(String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
-/// One SQL input — typically a migration file. Callers pass sources already in apply order.
-#[derive(Debug, Clone)]
+impl std::error::Error for Error {}
+
+/// Analysis configuration, shared by every entry point. `Config::default()` assumes nothing and
+/// checks every migration.
+#[derive(Debug, Clone, Default)]
+pub struct Config {
+    /// Check only the migrations after this version. The others have run already, and so have those
+    /// without a version; they still shape the tables that the checked ones alter.
+    pub after: Option<Version>,
+    /// Storage assumptions for type names the analyzer cannot resolve from DDL (extension types), as
+    /// [`parse_assume_spec`] reads them.
+    pub assume: BTreeMap<String, ColumnKind>,
+}
+
+/// One SQL input, typically a migration file. The WebAssembly module reads it from JSON.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SqlSource {
     /// Where the SQL came from; appears verbatim in origins, reports, and notes (a path, for
-    /// file-based callers).
+    /// file-based callers). A migration has its [`Version`] here.
     pub name: String,
     /// The complete SQL text — any number of statements; rowdiet splits it itself.
     pub sql: String,
@@ -67,99 +87,79 @@ impl SqlSource {
             sql: sql.into(),
         }
     }
+
+    /// A source from the bytes of a file. Invalid UTF-8 becomes U+FFFD, so encoding damage cannot abort an analysis.
+    pub fn from_bytes(name: impl Into<String>, sql: Vec<u8>) -> Self {
+        // `from_utf8_lossy(&sql).into_owned()` alone would copy every valid file a second time.
+        let sql = String::from_utf8(sql).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        Self::new(name, sql)
+    }
 }
 
-/// A `CREATE TABLE` whose text contains this marker is exempt from the gate (still listed, as
-/// ignored); a `DO` statement carrying it is not scanned for DDL at all.
-pub const IGNORE_MARKER: &str = "rowdiet:ignore";
-
-/// Which parser produces the `DdlOp` stream. Both feed the identical fold/layout/report pipeline,
-/// so backends are swappable per call — useful for hacking and for the differential oracle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ParserBackend {
-    /// Pure-Rust sqlparser (the default; the wasm-bindgen-compatible path).
-    #[default]
-    Sqlparser,
-    /// The real PostgreSQL 17 grammar via libpg_query (native / wasip1 targets only).
-    #[cfg(feature = "pg-exact")]
-    PgExact,
-}
-
-/// Analyze SQL sources in the given order (callers pass migration files version-sorted; see
-/// [`version::compare`] and [`fs::analyze_dir`]).
-pub fn analyze_sources(sources: &[SqlSource], config: &Config) -> Analysis {
-    analyze_sources_with(ParserBackend::Sqlparser, sources, config)
-}
-
-/// [`analyze_sources`] with an explicit parser backend.
-pub fn analyze_sources_with(backend: ParserBackend, sources: &[SqlSource], config: &Config) -> Analysis {
+/// Analyze migrations. Each source is one, and those with a version in their name are replayed in the
+/// order of the versions. The others come behind them, in the given order.
+///
+/// # Errors
+///
+/// When [`Config::after`] cannot work: no migration can come after it, because the newest one is older
+/// or none has a version, or two folders use the same version. Also when a source has a NUL character,
+/// which is what is left of UTF-16. Statements that fail to parse are notes in the analysis.
+pub fn analyze_sources(sources: &[SqlSource], config: &Config) -> Result<Analysis, Error> {
+    if let Some(source) = sources.iter().find(|source| source.sql.contains('\0')) {
+        return Err(Error(format!("{} is no UTF-8 text", source.name)));
+    }
+    let series = Series::of(sources);
+    if let Some(after) = &config.after {
+        series.can_start_after(after)?;
+    }
     let mut folder = fold::Folder::new(config.assume.clone());
-    for source in sources {
-        // The marker only counts inside comments — a string literal like
-        // DEFAULT 'rowdiet:ignore' must never exempt a table. Markers written in the file but
-        // attached to no statement (e.g. on their own line above a CREATE, which the splitter
-        // consumes as a leading comment) would otherwise vanish silently; they get a note.
-        // Every statement is a substring of the file, so one containment miss up front settles
-        // the whole file's marker scans.
-        let file_has_marker = source.sql.contains(IGNORE_MARKER);
-        let mut stranded: Vec<u32> = if file_has_marker {
-            split::comment_marker_lines(&source.sql, IGNORE_MARKER)
-        } else {
-            Vec::new()
+    let mut checked = 0;
+    for migration in &series.migrations {
+        let new = match (&config.after, &migration.version) {
+            (Some(after), Some(version)) => version > after,
+            (Some(_), None) => false,
+            (None, _) => true,
         };
-        for raw in split::split(&source.sql) {
-            let origin = Origin {
-                source: source.name.clone(),
-                line: raw.line,
-            };
-            let attached = if file_has_marker {
-                split::comment_marker_lines(&raw.text, IGNORE_MARKER)
-            } else {
-                Vec::new()
-            };
-            for rel in &attached {
-                let abs = raw.line + rel - 1;
-                if let Some(pos) = stranded.iter().position(|&l| l == abs) {
-                    stranded.remove(pos);
-                }
-            }
-            let ignore_marker = !attached.is_empty();
-            if is_do_statement(&raw.text) {
-                // The marker waives the body scan entirely — for DO blocks whose dynamic DDL a
-                // human has judged irrelevant to layout (e.g. partition-creation loops). Inside
-                // the dollar-quoted body the marker is a plpgsql comment, scanned separately.
-                let body_marker = file_has_marker
-                    && split::dollar_quoted_body(&raw.text)
-                        .is_some_and(|body| !split::comment_marker_lines(body, IGNORE_MARKER).is_empty());
-                if !ignore_marker && !body_marker {
-                    scan_do_block(backend, &mut folder, &raw.text, &origin);
-                }
-                continue;
-            }
-            match extract_with(backend, &raw.text) {
-                Ok(ops) => folder.apply(ops, &origin, ignore_marker),
-                Err(error) => folder.skipped(&origin, error, extract::sniff(&raw.text)),
-            }
-        }
-        for line in stranded {
-            folder.unused_ignore_marker(&Origin {
-                source: source.name.clone(),
-                line,
-            });
-        }
+        checked += usize::from(new);
+        folder.start_migration(new);
+        replay(&mut folder, migration.source);
+        folder.end_migration();
     }
-    let (tables, notes) = folder.finish();
-    Analysis {
-        tables: tables.into_iter().map(report::build).collect(),
-        notes,
+    let folded = folder.finish();
+    let warned = folded.warned.clone();
+    let mut analysis = Analysis::of(folded, checked, config.after.clone());
+    if series.has_one_sequence() {
+        let findings = analysis.findings.iter().map(|finding| &finding.origin.source);
+        let versions = findings.chain(&warned).filter_map(|source| Version::of_path(source));
+        analysis.clean_after = versions.max();
     }
+    Ok(analysis)
 }
 
-fn extract_with(backend: ParserBackend, text: &str) -> Result<Vec<extract::DdlOp>, String> {
-    match backend {
-        ParserBackend::Sqlparser => extract::extract(&extract::preprocessed(text)),
-        #[cfg(feature = "pg-exact")]
-        ParserBackend::PgExact => extract_pgq::extract(text),
+/// A statement without any of these words changes no table.
+const DDL: [&str; 3] = ["create", "alter", "drop"];
+
+fn replay(folder: &mut fold::Folder, source: &SqlSource) {
+    for statement in split::split(&source.sql) {
+        let origin = Origin {
+            source: source.name.clone(),
+            line: statement.line,
+        };
+        if is_do_statement(&statement.text) {
+            scan_do_block(folder, &statement, &origin);
+            continue;
+        }
+        // A migration can hold megabytes of rows, so an INSERT goes without a parse.
+        if split::find_words(&statement.text, &DDL).next().is_none() {
+            if let Some((start, uses)) = extract::used_by_position(&statement.text) {
+                folder.used_by_position(&uses, &origin.behind(&statement.text[..start]));
+            }
+            continue;
+        }
+        match extract_pgq::extract(&statement.text) {
+            Ok(ops) => folder.apply(ops, &origin, statement.ignored),
+            Err(error) => folder.skipped(&origin, &error, extract::sniff(&statement.text), statement.ignored),
+        }
     }
 }
 
@@ -169,259 +169,73 @@ fn is_do_statement(text: &str) -> bool {
         .is_some_and(|w| w.eq_ignore_ascii_case("do"))
 }
 
-/// Best-effort scan of a `DO $$ … $$` body — full plpgsql semantics are out of scope, but the
-/// common migration patterns are statically recoverable: type-creating DDL behind idempotency
-/// guards is folded (layout-safe — a column using the type implies it exists), table DDL is
-/// surfaced as a conditional-execution note (never folded), and DDL-looking fragments that
-/// resist parsing (dynamic `EXECUTE format(...)`) produce one loud summary note.
-fn scan_do_block(backend: ParserBackend, folder: &mut fold::Folder, text: &str, origin: &Origin) {
-    let Some(body) = split::dollar_quoted_body(text) else {
-        folder.do_block_note(
-            origin,
-            "DO block without a dollar-quoted body — not analyzed".to_string(),
-        );
+/// Best-effort scan of a `DO $$ … $$` body: its DDL is folded as if it ran, whatever the plpgsql
+/// around it says.
+fn scan_do_block(folder: &mut fold::Folder, statement: &split::RawStatement, origin: &Origin) {
+    let Some(fragments) = split::split_dollar_body(&statement.text) else {
+        if !statement.ignored {
+            folder.skipped_block(origin);
+        }
         return;
     };
-    let mut unanalyzable = 0u32;
-    for fragment in split::split(body) {
-        match scan_fragment(backend, &fragment.text) {
-            FragmentOutcome::NoDdl => {}
-            FragmentOutcome::Ops(ops) => {
-                for op in ops {
-                    dispatch_do_op(folder, op, origin);
+    for fragment in fragments {
+        let ignored = statement.ignored || fragment.ignored;
+        let origin = Origin {
+            source: origin.source.clone(),
+            line: origin.line + fragment.line - 1,
+        };
+        let at = |start: usize| origin.behind(&fragment.text[..start]);
+        match scan_fragment(&fragment.text) {
+            FragmentOutcome::NoDdl => {
+                if let Some((start, uses)) = extract::used_by_position(&fragment.text) {
+                    folder.used_by_position(&uses, &at(start));
                 }
             }
-            FragmentOutcome::Dynamic(ops) => {
+            FragmentOutcome::Ops { ops, start } => {
                 for op in ops {
-                    if !dispatch_dynamic_op(folder, op, origin) {
-                        unanalyzable += 1;
-                    }
+                    folder.apply_conditional(op, &at(start), ignored);
                 }
             }
-            FragmentOutcome::Unanalyzable => unanalyzable += 1,
+            FragmentOutcome::Unreadable { error, start } => {
+                let target = extract::sniff(&fragment.text[start..]);
+                folder.skipped(&at(start), &error, target, ignored);
+            }
         }
-    }
-    if unanalyzable > 0 {
-        let detail = format!("DO block: {unanalyzable} DDL-like fragment(s) not statically analyzable (dynamic SQL?)");
-        folder.do_block_note(origin, detail);
     }
 }
 
 enum FragmentOutcome {
     NoDdl,
-    Ops(Vec<extract::DdlOp>),
-    /// Ops recovered from a dynamic `EXECUTE [format(]'…'` template — classifiable, never
-    /// foldable (names may come from placeholders).
-    Dynamic(Vec<extract::DdlOp>),
-    Unanalyzable,
+    /// Ops of the DDL that begins at `start`, behind the control flow.
+    Ops {
+        ops: Vec<extract::DdlOp>,
+        start: usize,
+    },
+    /// DDL that begins at `start` and does not parse.
+    Unreadable {
+        error: String,
+        start: usize,
+    },
 }
-
-/// Placeholder stand-in for `%I`/`%s` in dynamic templates. Distinctive on purpose: an op whose
-/// target still contains it had a placeholder where the table name goes.
-const DYNAMIC_TOKEN: &str = "rowdiet_dyn";
 
 /// plpgsql fragments carry control-flow prefixes (`BEGIN`, `IF … THEN`), so parse from each
-/// word-boundary CREATE/ALTER/DROP until one parses. Fragments that resist direct parsing get
-/// one more chance as a dynamic `EXECUTE` template: substitute the format placeholders and
-/// parse that (`%I`/`%s` need an identifier in name positions but a number in value positions —
-/// e.g. hash-partition `REMAINDER %s` — so both substitutions are tried).
-fn scan_fragment(backend: ParserBackend, fragment: &str) -> FragmentOutcome {
-    // Each anchor costs a full parse of the fragment tail, so unbounded retries are quadratic
-    // in keyword count — a hostile 8k-keyword body took 45 s. Real plpgsql fragments carry a
-    // handful of DDL keywords; past the cap the fragment is reported not analyzable (loud).
-    const MAX_PARSE_ATTEMPTS: u32 = 32;
-    let mut attempts = 0u32;
-    let mut from = 0usize;
-    let mut saw_ddl_keyword = false;
-    while let Some(relative) = find_ddl_keyword(&fragment[from..]) {
-        saw_ddl_keyword = true;
-        if attempts >= MAX_PARSE_ATTEMPTS {
-            return FragmentOutcome::Unanalyzable;
-        }
-        attempts += 1;
-        let start = from + relative;
-        if let Ok(ops) = extract_with(backend, &fragment[start..]) {
-            return FragmentOutcome::Ops(ops);
-        }
-        from = start + 1;
-    }
-    if !saw_ddl_keyword {
-        return FragmentOutcome::NoDdl;
-    }
-    if let Some(template) = execute_template(fragment) {
-        for token in [DYNAMIC_TOKEN, "0"] {
-            let substituted = substitute_format(&template, token);
-            if let Ok(ops) = extract_with(backend, &substituted) {
-                return FragmentOutcome::Dynamic(ops);
-            }
-        }
-    }
-    FragmentOutcome::Unanalyzable
-}
-
-/// The first single-quoted literal after a word-boundary `EXECUTE` — the SQL template of the
-/// `EXECUTE format('…', …)` / `EXECUTE '…'` idioms ('' unescaped). Concatenation-built dynamic
-/// SQL stays unanalyzable.
-fn execute_template(fragment: &str) -> Option<String> {
-    let b = fragment.as_bytes();
-    let mut i = find_word(fragment, b"execute")? + b"execute".len();
-    while i < b.len() && b[i] != b'\'' {
-        i += 1;
-    }
-    i += 1;
-    let mut template: Vec<u8> = Vec::new();
-    while i < b.len() {
-        if b[i] == b'\'' {
-            if b.get(i + 1) == Some(&b'\'') {
-                template.push(b'\'');
-                i += 2;
-            } else {
-                return Some(String::from_utf8_lossy(&template).into_owned());
-            }
-        } else {
-            template.push(b[i]);
-            i += 1;
-        }
-    }
-    None
-}
-
-/// `%I`/`%s` (and `%n$I`/`%n$s`) → `token`, `%L` → `'0'`, `%%` → `%`.
-fn substitute_format(template: &str, token: &str) -> String {
-    let b = template.as_bytes();
-    let mut out = String::with_capacity(template.len());
-    let mut i = 0usize;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let mut j = i + 1;
-            while j < b.len() && b[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > i + 1 && b.get(j) == Some(&b'$') {
-                j += 1;
-            }
-            match b.get(j) {
-                Some(b'I' | b'i' | b's') => {
-                    out.push_str(token);
-                    i = j + 1;
-                    continue;
+/// CREATE/ALTER/DROP until one parses. The string of an `EXECUTE` is not read.
+fn scan_fragment(fragment: &str) -> FragmentOutcome {
+    // Each attempt parses the rest of the fragment, so without a limit the time is quadratic in the
+    // number of keywords: a hostile body with 8,000 of them took 45 s.
+    const MAX_PARSE_ATTEMPTS: usize = 32;
+    let mut unreadable = FragmentOutcome::NoDdl;
+    for start in split::find_words(fragment, &DDL).take(MAX_PARSE_ATTEMPTS) {
+        match extract_pgq::extract(&fragment[start..]) {
+            Ok(ops) => return FragmentOutcome::Ops { ops, start },
+            Err(error) => {
+                if let FragmentOutcome::NoDdl = unreadable {
+                    unreadable = FragmentOutcome::Unreadable { error, start };
                 }
-                Some(b'L' | b'l') => {
-                    out.push_str("'0'");
-                    i = j + 1;
-                    continue;
-                }
-                Some(b'%') if j == i + 1 => {
-                    out.push('%');
-                    i = j + 1;
-                    continue;
-                }
-                _ => {}
             }
         }
-        let ch_len = utf8_len(b[i]);
-        out.push_str(&template[i..i + ch_len]);
-        i += ch_len;
     }
-    out
-}
-
-fn utf8_len(first: u8) -> usize {
-    match first {
-        0x00..=0x7F => 1,
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        _ => 4,
-    }
-}
-
-/// Dynamic ops are classified, never folded. Returns false when the op stays unanalyzable.
-/// Partition children of a modeled parent are layout-inert (they inherit the parent verbatim),
-/// so the ubiquitous `EXECUTE format('CREATE TABLE … PARTITION OF …')` loop earns silence.
-fn dispatch_dynamic_op(folder: &mut fold::Folder, op: extract::DdlOp, origin: &Origin) -> bool {
-    use extract::DdlOp;
-    let concrete = |name: &extract::RawName| !name.key.contains(DYNAMIC_TOKEN);
-    match &op {
-        DdlOp::CreateTable {
-            partition_of: Some(parent),
-            ..
-        } if concrete(parent) => folder.has_table(&parent.key),
-        DdlOp::CreateTable {
-            name,
-            partition_of: None,
-            ..
-        } if concrete(name) => {
-            dispatch_do_op(folder, op, origin);
-            true
-        }
-        DdlOp::DropTables { names, .. } if names.iter().all(concrete) => {
-            dispatch_do_op(folder, op, origin);
-            true
-        }
-        DdlOp::AddColumn { table, .. }
-        | DdlOp::DropColumns { table, .. }
-        | DdlOp::RenameColumn { table, .. }
-        | DdlOp::RenameTable { table, .. }
-        | DdlOp::SetColumnType { table, .. }
-        | DdlOp::SetNotNull { table, .. }
-            if concrete(table) =>
-        {
-            dispatch_do_op(folder, op, origin);
-            true
-        }
-        DdlOp::Irrelevant => true,
-        _ => false,
-    }
-}
-
-fn find_ddl_keyword(text: &str) -> Option<usize> {
-    [b"create".as_slice(), b"alter".as_slice(), b"drop".as_slice()]
-        .into_iter()
-        .filter_map(|keyword| find_word(text, keyword))
-        .min()
-}
-
-/// The first word-boundary, case-insensitive occurrence of `word` in `text`.
-fn find_word(text: &str, word: &[u8]) -> Option<usize> {
-    let b = text.as_bytes();
-    let mut i = 0usize;
-    while i + word.len() <= b.len() {
-        let boundary_before = i == 0 || !split::ident_byte(b[i - 1]);
-        let boundary_after = b.get(i + word.len()).is_none_or(|&c| !split::ident_byte(c));
-        if boundary_before && boundary_after && b[i..i + word.len()].eq_ignore_ascii_case(word) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn dispatch_do_op(folder: &mut fold::Folder, op: extract::DdlOp, origin: &Origin) {
-    use extract::DdlOp;
-    match op {
-        DdlOp::CreateEnum { .. }
-        | DdlOp::CreateComposite { .. }
-        | DdlOp::CreateRange { .. }
-        | DdlOp::CreateBase { .. }
-        | DdlOp::CreateDomain { .. }
-        | DdlOp::DropTypes { .. }
-        | DdlOp::RenameType { .. } => folder.apply(vec![op], origin, false),
-        DdlOp::CreateTable { name, .. } => folder.conditional_table_ddl(&name, "CREATE TABLE", origin),
-        DdlOp::AddColumn { table, .. } => folder.conditional_table_ddl(&table, "ALTER TABLE (add column)", origin),
-        DdlOp::DropColumns { table, .. } => folder.conditional_table_ddl(&table, "ALTER TABLE (drop column)", origin),
-        DdlOp::RenameColumn { table, .. } => {
-            folder.conditional_table_ddl(&table, "ALTER TABLE (rename column)", origin);
-        }
-        DdlOp::RenameTable { table, .. } => folder.conditional_table_ddl(&table, "ALTER TABLE (rename)", origin),
-        DdlOp::SetColumnType { table, .. } => folder.conditional_table_ddl(&table, "ALTER TABLE (set type)", origin),
-        DdlOp::SetNotNull { table, .. } => folder.conditional_table_ddl(&table, "ALTER TABLE (nullability)", origin),
-        DdlOp::DropTables { names, .. } => {
-            for name in names {
-                folder.conditional_table_ddl(&name, "DROP TABLE", origin);
-            }
-        }
-        DdlOp::Irrelevant => {}
-    }
+    unreadable
 }
 
 #[cfg(test)]

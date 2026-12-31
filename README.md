@@ -1,224 +1,223 @@
-# rowdiet — a static column-tetris linter for Postgres migrations
+# rowdiet: a column order linter for Postgres migrations
 
 [![crates.io](https://img.shields.io/crates/v/rowdiet.svg)](https://crates.io/crates/rowdiet) [![docs.rs](https://img.shields.io/docsrs/rowdiet-core)](https://docs.rs/rowdiet-core) [![CI](https://github.com/rowdiet/rowdiet/actions/workflows/ci.yml/badge.svg)](https://github.com/rowdiet/rowdiet/actions/workflows/ci.yml)
 
-**rowdiet** lints Postgres migration SQL for wasted alignment padding (the *column tetris*
-problem) **statically, with no database**. It parses your `CREATE TABLE` / `ALTER TABLE`
-statements, computes the on-disk row layout Postgres will actually use (postgres column padding,
-alignment, and ordering), and reports the bytes per row you can recover by reordering columns —
-**before** the migration is applied, while reordering is still free.
+Postgres stores the columns of a row in the order of the table definition. It pads them, so that each
+value starts at an offset that suits its type ([storage layout][pgstorage]).
 
-**Try it in your browser: [rowdiet.dev](https://rowdiet.dev)** — the same engine compiled to
-WebAssembly, with draggable byte rulers; nothing leaves the page.
-
-```
-$ rowdiet migrations/ --rows 10000000 --suggest
-■ account (V1__init.sql:1) — 6 columns — estimate — long-form varlena scenario
-  current  : 13 B padding/row (long-form scenario)
-  suggested: 1 B padding/row (long-form scenario) → 12 B/row avoidable
-  order    : id, balance, flags, kind, active, note
-  × 10000000 rows ≈ 120.0 MB
-  -- rowdiet suggestion (column order only — re-attach defaults/constraints/options):
-  CREATE TABLE account (
-      id BIGINT NOT NULL,
-      balance BIGINT NOT NULL,
-      flags INTEGER NOT NULL,
-      kind SMALLINT NOT NULL,
-      active BOOLEAN NOT NULL,
-      note TEXT
-  );
-1 table(s) analyzed — 1 with avoidable waste, 0 statement(s) skipped
+```sql
+CREATE TABLE payment (
+    refunded boolean NOT NULL,
+    amount bigint NOT NULL,
+    disputed boolean NOT NULL,
+    account_id bigint NOT NULL
+);
 ```
 
-## Why lint column order?
+A `bigint` starts at a multiple of 8, so each `boolean` takes 8 bytes here, and the four values take 32.
+With both booleans in front they take 24. The order is free to change until the migration has run in
+production. After that, a new order is a [rewrite of the table][colpos].
 
-Postgres stores a row's columns in definition order and inserts invisible padding bytes so each
-value starts on its type's alignment boundary (1/2/4/8 — [`typalign`][pgtype]; row layout per
-the [storage docs][pgstorage]). A `boolean` before a `bigint` costs 7
-dead bytes on **every row**. Reordering columns to descending alignment recovers it: published
-fleet-wide runs report 10–21% of total disk ([2ndQuadrant, "On Rocks and Sand"][rocks]: 21%;
-[Braintree/PayPal, across 100+ TB][braintree]: ~10%). Fewer bytes per row also means more rows
-per 8 kB page, so the win compounds through cache and I/O.
+rowdiet reads your migration files, without a database, and names the columns to move:
 
-The catch: Postgres cannot reorder columns in place — [the wiki's remedies][colpos] are all
-rewrites, and decoupling logical from physical order was [prototyped on pgsql-hackers and
-abandoned][lco]. So once a migration is applied the fix costs a table rewrite, which makes
-column order a **pre-apply, CI-time** concern — exactly where a static linter fits.
+```
+$ rowdiet db/migration
+db/migration/V2__create_payment.sql:1: payment wastes about 8 bytes per row
+    fix: move disputed above amount
+db/migration/V3__account_limits.sql:1: the columns added to account waste about 4 bytes per row
+    fix: move login_count above credit_limit
 
-## Highlights
+2 findings
+Postgres pads columns to align them, so their order changes the size of the rows (https://rowdiet.dev). Reordering is free until the migration has run in production.
+To keep an order, add a comment to the statement: -- rowdiet:ignore <reason>
+If these migrations have run in production already, leave them out: --after 3
+```
 
-- **Static & zero-DB** — parses migration files; nothing to install in Postgres.
-- **Migration-series aware** — folds `CREATE TABLE` + later `ALTER TABLE ADD COLUMN` (and drops,
-  renames, type changes) across files in version order (`V1__`, `V1_2__`, timestamps), so it
-  lints the table's *final physical order*, not one statement at a time.
-- **Two-tier reporting** — byte-exact for fixed-width tables, labeled estimates when varlena is
-  involved (see below); it never claims savings that MAXALIGN rounding or varlena
-  data-dependence can take away.
-- **Embeddable** — a pure-Rust core crate (`rowdiet-core`, wasm32-clean) with a thin CLI; a
-  numeric CI gate (`--fail-over`) no other tool offers.
-- **Loud degradation** — statements the parser can't handle are skipped *visibly*, and tables
-  they touch are flagged incomplete. A linter must never be silently wrong.
+Try it in your browser at [rowdiet.dev](https://rowdiet.dev). The page runs the same engine as
+WebAssembly, and your SQL never leaves it.
 
-## Install & use
+## Install
 
 ```sh
-cargo install rowdiet            # or from a checkout: cargo install --path crates/rowdiet
-# builds on Rust 1.88+ (rust-version, verified by CI)
-cargo rowdiet migrations/        # installs a cargo subcommand too (cargo-rowdiet)
-rowdiet migrations/                          # report
-rowdiet migrations/ --fail-over 0            # CI gate: exit 1 on any avoidable byte/row
-rowdiet migrations/ --fail-over 0 --fail-on-degraded   # also fail when statements were skipped
-rowdiet migrations/ --format github          # GitHub Actions annotations
-rowdiet migrations/ --format json | jq .     # full structured report
-rowdiet - < schema.sql                       # stdin
-rowdiet migrations/ --assume-type vector=varlena:d   # teach extension types
-rowdiet migrations/ --parser pg-exact        # parse with the real PG17 grammar (libpg_query)
-rowdiet migrations/ --baseline rowdiet-baseline.json                    # gate against accepted debt
-rowdiet migrations/ --baseline rowdiet-baseline.json --fail-over 0 --update-baseline   # (re)write it
-rowdiet migrations/ --baseline rowdiet-baseline.json --accept account   # accept one table's growth
+cargo install rowdiet
 ```
 
-Paths can mix directories, individual files, and `-` (stdin). A directory is scanned
-recursively for `*.sql` (any case) and expanded in version order; dot-prefixed entries are
-skipped (an explicitly passed dot-directory still works), and symlinked directories are not
-entered — a symlinked `.sql` file is still read through its link. Explicit file arguments are
-analyzed in the order given, never re-sorted — so prefer `rowdiet migrations/` over
-`rowdiet migrations/*.sql`: a shell glob expands lexicographically, which puts `V10` before
-`V2`. A directory argument that matches no SQL files gets a loud `empty-scan` note rather than
-a silent pass.
+The build needs Rust 1.88, a C compiler and libclang (`libclang-dev` on Debian and Ubuntu), because
+rowdiet reads SQL with the grammar of PostgreSQL 17 ([libpg_query][pg_query]).
 
-Exit codes: `0` clean, `1` gate exceeded, `2` operational error. Exempt a deliberate layout with
-a `-- rowdiet:ignore` comment inside the `CREATE TABLE` statement — the marker counts only in
-comments (never in string literals), and a marker that ends up attached to no statement gets a
-note instead of vanishing. Skipped statements, incomplete tables, and empty scans are reported
-in the gate summary either way; `--fail-on-degraded` turns them into a failure (recommended
-under `--parser pg-exact`, where skips should be zero).
+For Gradle and Maven there is [rowdiet-jvm](https://github.com/rowdiet/rowdiet-jvm).
 
-`--format github` emits runner-safe annotations: property values and messages are
-workflow-command-escaped, and output respects the runner's 10-annotations-per-severity cap with
-a loud suppression notice instead of silent loss. When `$GITHUB_STEP_SUMMARY` is set (any
-GitHub Actions job), the full uncapped report is also appended to the job summary.
+## Use it
 
-### Brownfield adoption: the baseline
+```sh
+rowdiet db/migration --after 133
+```
 
-A zero-tolerance gate is useless on a schema that already carries debt — applied tables are
-expensive to rewrite. `--update-baseline` freezes the current state into a reviewed JSON file:
-one entry per table over the fail-over, recording its avoidable bytes and a layout signature
-(the ordered column storage kinds). From then on, `--baseline` gates **new tables** at the
-fail-over, **baselined tables** at their recorded allowance, and reports tables that improved as
-ratchet opportunities — tightening is always an explicit act, never automatic.
+`--after` names the newest migration that has run in production on the day you start. rowdiet reads the
+older files to learn the tables, and checks what the later ones add. You set it once. A new project does not
+need it.
 
-Allowances stick to the layout, not just the name. `ADD COLUMN` appends, so an append keeps the
-allowance alive and only the added waste can fail the gate (`grown since baseline`) — accept it
-with `--accept <table>` (a one-entry, reviewable baseline diff) or reorder the columns in the
-new migration before it ships. Any other layout change (reorder, drop, type change) expires the
-allowance (`modified since baseline`): the table was rewritten anyway, so it either meets the
-fail-over or gets re-accepted deliberately.
+- The version of a file is the number at the start of its name, or of the name of its folder:
+  `V133__x.sql`, `0133_x.sql`, `20260131120000_x/migration.sql`. `--after` also takes a file name.
+- A version past your newest migration is an error, so you notice a typo.
+- All files with that very version count as old, and so do files without a version, such as repeatable
+  migrations. A migration with an older version that you merge later counts as old, too.
+- One run checks one sequence of versions, and a table name stands for one table in it. If two services
+  count on their own, give each one its own run with its own `--after`.
 
-### As a library (refinery guard, four lines)
+The exit code is 0 when no column should move, even if there are warnings. It is 1 when columns should move,
+and 2 when the check cannot run, for example because a folder holds no SQL files.
+
+In GitHub Actions the findings appear next to the migration in the pull request:
+
+```yaml
+- run: cargo install rowdiet
+- run: rowdiet db/migration --after 133
+```
+
+GitHub shows the first ten of them there, and the log has all.
+
+### Write columns in a good order
+
+In a new table, put the types of a fixed size first, and start with those that align to 8 bytes: `bigint`,
+`timestamptz`, `double precision`. Then come those that align to 4, such as `integer`, `date` and enums, and then
+`smallint`. All the others follow, such as `text`, `numeric` and `boolean`, and the rare `timetz` and `macaddr`.
+A `uuid` can stand anywhere.
+
+Columns that you add to an existing table go the other way round, with `bigint` last.
+
+Columns in this order have no finding. The rule also fits into the instructions for a coding agent.
+
+### Keep an order
+
+Add a comment to the statement: above it, inside it, or behind its semicolon. The same comment silences a
+warning.
+
+```sql
+-- rowdiet:ignore the export job reads these columns by position
+CREATE TABLE export_line (
+```
+
+### A migration ran although it had a finding
+
+Leave the file as it is, because tools such as Flyway compare its checksum. Move `--after` to its
+version. The same goes for a warning.
+
+### More options
+
+```sh
+rowdiet - < schema.sql                                  # read standard input
+rowdiet db/migration --format json                      # everything rowdiet knows, for scripts
+rowdiet db/migration --assume-type ean13=fixed:8:d      # describe a type that rowdiet does not know
+cargo rowdiet db/migration                              # the same tool as a cargo subcommand
+```
+
+Postgres knows the numbers for `--assume-type`: `SELECT typlen, typalign FROM pg_type WHERE typname = 'ean13'`.
+A `typlen` of -1 means `varlena`, as in `NAME=varlena:i`.
+
+## What it checks
+
+- **New tables**, as they stand at the end of the file that creates them.
+- **Columns added to an existing table.** Postgres puts them at the end of the row, in the order in which
+  they are added, so rowdiet orders them among themselves.
+
+Both also count inside a `DO` block, unless the block builds its SQL from strings. A later migration can
+settle a finding, for example with a column that fills the gap. It never makes an older migration fail. A later
+file that only drops the table or its columns settles nothing, because it can be one that undoes a migration.
+
+**The number** is what the edit saves in a typical row. In such a row every column has a value, and the
+texts are short, with all kinds of lengths. Postgres fills each row up to a multiple of 8 bytes, and this
+space is part of the number. Rows with long texts or many NULLs usually save less.
+
+**The fix** moves few columns and makes no row larger, whatever its values are. This holds for the table as
+your files leave it, with [one exception][exception] for rows of about 2 kB and more. Columns of variable
+length keep their order among themselves, because the best one depends on the data. If a migration uses the
+columns by position, as `INSERT INTO t VALUES` and `INSERT INTO other SELECT * FROM t` do, the fix points to
+that statement. Below 3 bytes per row rowdiet stays quiet.
+
+The [design notes][design] have the proof and the measurements.
+
+## In a test
 
 ```rust
 #[test]
-fn migrations_are_byte_packed() {
-    let analysis = rowdiet_core::fs::analyze_dir("migrations", &Default::default()).unwrap();
-    assert!(analysis.notes.is_empty(), "statements were skipped: {:#?}", analysis.notes);
-    assert_eq!(analysis.worst_avoidable(), 0, "column order wastes bytes: {analysis:#?}");
+fn migrations_waste_no_space() {
+    let config = rowdiet_core::Config {
+        after: Some("133".parse().unwrap()),
+        ..Default::default()
+    };
+    let analysis = rowdiet_core::fs::analyze_dir("migrations", &config).unwrap();
+    assert!(analysis.is_clean(), "{analysis}");
 }
 ```
 
-`worst_avoidable()` is the largest avoidable-bytes figure among non-ignored tables;
-`Analysis::gated_tables()` iterates exactly the tables the gate considers, for hand-rolled
-policies that must not drift from `baseline::evaluate`'s filter.
+A passing test hides warnings, so `is_clean` is also false when rowdiet cannot read a table or does not know
+a type. To accept a warning, add `-- rowdiet:ignore <reason>` to the statement, or describe the type in
+`Config::assume`.
 
-The notes assertion matters: a gate that only counts avoidable bytes stays green over statements
-the parser could not read. Pointing at a directory with no SQL is itself a note — `analyze_dir`
-records an `empty_scan` — so the `notes.is_empty()` check above also catches a mistyped path or a
-glob that matched nothing. If you narrow that check to specific note kinds, keep `EmptyScan` in the
-set, or an empty scan slips through silently.
+Like the command, `rowdiet-core` needs a C compiler and libclang. For WebAssembly, build it for
+`wasm32-wasip1` with [this recipe](https://github.com/rowdiet/rowdiet/blob/main/wasm/README.md).
 
-Discover the directories to scan rather than hardcoding them: a fixed list cannot flag a *new*
-`crates/<name>/migrations` that nobody added to it — rowdiet only sees the paths you pass it. Glob
-the directories, assert the discovered set is non-empty, then analyze each.
+## Limits
 
-Flyway users: run the CLI on the migrations directory in CI (Flyway has no non-JVM callback
-surface; a Java callback can shell out to `rowdiet` if you want runtime coupling).
+- rowdiet assumes 64-bit Postgres.
+- A `CREATE TABLE` or `ALTER TABLE` that rowdiet cannot read gives a warning, and the check goes on
+  without it. Placeholders such as `${schema}` and `{{ .Name }}` make a statement unreadable.
+- A type that the migrations do not define, and that rowdiet does not know, counts as text. A warning says
+  so, and `--assume-type` describes the type.
+- Some tables take their columns from elsewhere: a partition, a copy made with `LIKE`, a child table
+  (`INHERITS`), a typed table (`OF`), and a table made from a query. rowdiet checks only the columns that
+  later files add to them.
+- rowdiet leaves out what undoes a migration: the half of a file behind a mark such as `-- +goose Down` or
+  `-- Down Migration`, and files such as `1_x.down.sql`, `1_x_rollback.sql` or `rollback/1_x.sql`. If your
+  tool writes it in another way, pass only the files that run forward.
+- rowdiet does not follow `SET search_path`. A table without a schema counts as one in `public`.
+- rowdiet does not see what a function changes when a migration calls it.
+- All changesets of a Liquibase file count as one migration.
+- rowdiet does not follow a link to a folder, unless you name the link itself.
+- A dump such as `structure.sql` has no versions. Each run checks all of its tables, the old ones too.
 
-## How it reports
+## Upgrade from 0.1
 
-Fixed-width columns (int/bigint/timestamp/uuid/bool/…) are **byte-exact from DDL alone** — they
-are never TOASTed or compressed. That includes the null-bitmap residue after `DROP COLUMN`:
-Postgres keeps dropped attribute slots and stores a NULL for each in every subsequent row, so a
-post-drop table's footprint carries a bitmap sized by the original column count (verified
-against pageinspect). Varlena columns (text/varchar/numeric/jsonb/bytea/inet/arrays/…)
-are stored three data-dependent ways (short form ≤126 B unaligned / long form 4-byte header,
-aligned / 18-byte TOAST pointer, unaligned), so their padding cannot be known statically.
-rowdiet therefore reports per table:
+- **Start.** Set `--after` to your newest version and delete the baseline file. `--baseline`,
+  `--update-baseline` and `--accept` are gone. Services that count their versions on their own need one run each.
+  A dump has no versions, so its old tables cannot be left out yet.
+- **Exit code.** Each finding gives exit code 1. `--fail-over` and `--fail-on-degraded` are gone, and no
+  option replaces a limit in bytes. A table that rowdiet cannot read gives a warning.
+- **Report.** It names the edit, so `--suggest`, `--rows` and the list of all tables are gone. In GitHub
+  Actions the annotations need no `--format github`, and the notices and the job summary are gone.
+- **Ignored tables.** A `rowdiet:ignore` at a `CREATE TABLE` covers that statement. A later `ALTER TABLE`
+  needs its own.
+- **Parser.** rowdiet always reads SQL with the grammar of PostgreSQL, so `--parser` is gone.
+- **JSON.** `analysis.findings` replaces `gate` and `gate_exceeded`. The numbers of bytes can be fractions,
+  because they describe a typical row. `padding` includes the space at the end of the row, and
+  `avoidable_bytes_per_row` is 0 below 3 bytes. `gaps` has the padding in front of each column and at the end,
+  for the written and for the suggested order, and replaces `pad_before`. `header` replaces `dropped_columns`.
+  `warning` says whether the report prints a note. `type_display` has the names that the grammar of PostgreSQL
+  gives, such as `int8`. The `name` of a table leaves out the schema `public`. `altered_in`, `any_nullable`,
+  `assumed_types`, `fail_over`, `known_type`, `layout_signature`, `offset` and `proven_short` are gone, and so
+  are the notes `alter_skipped_table`, `empty_scan` and `unused_ignore_marker`.
+- **WebAssembly module.** The output is no JSON object but four texts with a NUL byte between them: the result
+  in one word, the finished report, the workflow commands, and the JSON of the command. An error has only the
+  first two. An unknown key in the input is an error. `rowdiet_free` is gone, because each instance is for one
+  call, and there is only one module, so `rowdiet-wasm-sqlparser` is gone too.
+- **Library.** `analysis.findings` replaces `worst_avoidable()` and `gated_tables()`. `analyze_sources`
+  returns a `Result`, and `analyze_dir` fails on a folder without SQL files. The grammar of PostgreSQL is the
+  only parser, so `ParserBackend` is gone, and each build needs a C compiler and libclang. The features
+  `pg-exact`, `fs` and `serde` are gone, because everything is always there. `Config::assume` takes what
+  `parse_assume_spec` returns, a `ColumnKind`, and `AssumedKind` is gone.
 
-- **exact tier** (only fixed-width columns): the headline is the **MAXALIGN-rounded footprint
-  delta** and rows-per-8kB-page. A reorder that removes padding but doesn't cross an 8-byte rung
-  reports **0 avoidable bytes** by design (raw padding is still shown).
-- **estimate tier** (any varlena): numbers describe the all-non-NULL, long-form scenario and are
-  labeled as such — never guaranteed savings. `varchar(n≤31)` is upgraded to *proven short,
-  unaligned* (typmod bounds the payload under the short-varlena limit).
+## Other tools
 
-The suggested order is: fixed columns before varlena, alignment descending, irregular-size types
-(`timetz`, `macaddr`) at the end of their group, varlenas alignment-descending with proven-short
-ones last. For all-regular schemas this provably yields zero padding under any NULL mask.
-
-Non-obvious type facts it models: `uuid` is char-aligned (16 B, never pads);
-`inet`/`cidr` are varlena; `numeric(p,s)` is varlena regardless of precision; `char(1)` is
-varlena (`bpchar`); an enum value is 4 bytes.
-
-## Limitations
-
-- 64-bit Postgres assumed (`MAXALIGN` 8) — the near-universal case.
-- Unknown/extension types default to (varlena, int-aligned), flagged, and teachable via
-  `--assume-type` / `Config::assume`. Types defined *in the migration set* (`CREATE TYPE … AS
-  ENUM/RANGE/…`, `CREATE DOMAIN`) resolve exactly by replay.
-- `ALTER TABLE` against tables created outside the analyzed files is noted, not modeled.
-- Migration files are version-ordered per directory. Flyway orders all configured locations
-  globally by version; if two directories share one version sequence, merge them (or lint them
-  together) so the fold order matches.
-- Temporary tables are skipped with a note (session-lived, no storage debt).
-- Known sqlparser gaps (`integer ARRAY` keyword form, `LIKE … INCLUDING`) are skipped
-  per-statement with a note; `CREATE UNLOGGED TABLE` is handled by keyword strip. The `pg-exact`
-  backend (`--parser pg-exact`) parses all of these natively.
-- `DO $$…$$` bodies get a best-effort scan on both backends: type-creating DDL behind
-  idempotency guards is folded (the common enum-guard pattern); table DDL inside a DO is never
-  folded — it surfaces as a conditional-execution note and marks the table incomplete. Dynamic
-  `EXECUTE format(...)` is classified by its literal template: partition-creation loops against
-  a modeled parent (the hand-rolled hash-partition idiom; pg_partman setups need nothing at all)
-  are recognized as layout-inert, dynamic DDL on a concrete table gets a targeted note, and only
-  genuinely opaque templates are flagged as not statically analyzable.
-- `--suggest` prints a reordered `CREATE TABLE` skeleton; it never rewrites files (editing an
-  applied migration breaks Flyway checksums / refinery divergence checks).
-
-## Prior art
-
-- [`pg_column_byte_packer`][packer] — Braintree's Ruby gem from the article above; reorders
-  columns at generation time inside ActiveRecord migrations. Ruby-only, generation-side.
-- Atlas's `PG110` check — flags inefficient order, but needs a dev database to diff against.
-- The `pg_column_tetris` extension — reports from inside a live Postgres install; no CI story.
-- pgtableoptimizer.com — a paste-a-table webpage; single-statement, and its numbers blend
-  estimates into exact figures (details in the comparison).
-- [squawk] — the adjacent Postgres migration linter (locking and downtime rules). No layout
-  rules today — a column-order check is an [open request there][squawk-860], where the
-  maintainer favors exactly the static approach rowdiet implements.
-
-Feature-by-feature table and dated accuracy notes: [docs/comparison.md](docs/comparison.md).
-
-[squawk-860]: https://github.com/sbdchd/squawk/issues/860
-
-[packer]: https://github.com/braintree/pg_column_byte_packer
-[squawk]: https://github.com/sbdchd/squawk
+[A comparison][comparison] lists the other tools that look at column order, and what each of them covers.
 
 ## License
 
 MIT OR Apache-2.0.
 
-[rocks]: https://www.enterprisedb.com/blog/rocks-and-sand
-[braintree]: https://medium.com/braintree-product-technology/postgresql-at-scale-saving-space-basically-for-free-d94483d9ed9a
+[design]: https://github.com/rowdiet/rowdiet/blob/main/docs/design.md
+[exception]: https://github.com/rowdiet/rowdiet/blob/main/docs/design.md#the-exception
+[comparison]: https://github.com/rowdiet/rowdiet/blob/main/docs/comparison.md
 [pgstorage]: https://www.postgresql.org/docs/current/storage-page-layout.html
-[pgtype]: https://www.postgresql.org/docs/current/catalog-pg-type.html
 [colpos]: https://wiki.postgresql.org/wiki/Alter_column_position
-[lco]: https://www.postgresql.org/message-id/flat/20150227182303.GH2384%40alvh.no-ip.org
+[pg_query]: https://github.com/pganalyze/libpg_query

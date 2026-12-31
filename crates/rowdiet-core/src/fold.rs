@@ -1,58 +1,58 @@
 //! Replays extracted DDL over an in-memory schema model, in version order: CREATE TABLE
 //! establishes physical column order, ALTER TABLE ADD COLUMN appends (as Postgres does), later
-//! type/nullability changes edit in place. Everything the model cannot absorb becomes a [`Note`]
-//! — visible degradation, never silent.
+//! type/nullability changes edit in place. What each new migration adds comes out as
+//! [`Addition`]s, and what the model cannot absorb as [`Note`]s.
 
-use crate::catalog::{AssumedKind, Catalog, Resolved, TypeRef};
-use crate::extract::{DdlOp, RawColumn, RawName, Sniff};
-use crate::layout::ColumnKind;
+use crate::catalog::{Catalog, UNKNOWN};
+use crate::extract::{CreateTable, DdlOp, RawColumn, RawName, Sniff, TypeRef, spelled};
+use crate::layout::{self, Align, ColumnKind, Offsets, Place, Reorder, walk};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Where a statement (or finding) came from — every table and note carries one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+/// Where a statement came from.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Origin {
     /// The [`SqlSource::name`](crate::SqlSource::name) the statement was read from (a path, for
     /// file-based callers).
     pub source: String,
-    /// 1-based line of the statement's first content byte; 0 for path-level notes (no line to
-    /// point at).
+    /// 1-based line of the statement's first content byte.
     pub line: u32,
 }
 
-/// `source:line` — except for path-level origins (line 0), which print the bare source, since
-/// there is no line to point at. The one place that convention lives; renderers should print
-/// origins through it rather than re-deciding when the line is real.
-impl std::fmt::Display for Origin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.line == 0 {
-            f.write_str(&self.source)
-        } else {
-            write!(f, "{}:{}", self.source, self.line)
+impl Origin {
+    /// The place behind `text`, which begins here.
+    pub(crate) fn behind(&self, text: &str) -> Self {
+        Self {
+            source: self.source.clone(),
+            line: self.line + text.matches('\n').count() as u32,
         }
     }
 }
 
-/// Stable category tag of a [`Note`] — what renderers label and gates count on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize), serde(rename_all = "snake_case"))]
+/// `source:line`.
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.source, self.line)
+    }
+}
+
+/// Stable category tag of a [`Note`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum NoteKind {
-    /// A statement did not parse; a sniffed ALTER target is flagged incomplete, a sniffed
-    /// CREATE leaves its table unanalyzed.
+    /// A statement did not parse, so the table it creates or alters is incomplete.
     SkippedStatement,
-    /// ALTER/DROP of a table never created in the analyzed set (pre-existing schema?).
+    /// No migration creates the table that this ALTER or DROP names.
     AlterUnknownTable,
-    /// ALTER of a table whose CREATE was itself skipped — the alteration cannot be modeled either.
-    AlterSkippedTable,
-    /// `CREATE TABLE AS SELECT`: column set unknown statically, table not analyzed.
+    /// The columns of a `CREATE TABLE AS SELECT` are unknown.
     CtasSkipped,
-    /// The declared column list is not the whole table (LIKE / INHERITS / typed table / absent
-    /// partition parent).
+    /// The table has more columns than the statement shows (`INHERITS`, `OF`, `LIKE`, or a partition
+    /// whose parent is unknown).
     IncompleteColumns,
     /// A column drop — every row written afterwards pays for a null bitmap sized by the original
     /// column count.
     DroppedColumn,
-    /// A type resolved by the flagged (varlena, int-aligned) fallback; noted once per type name.
+    /// A type that nothing describes. Noted once per type.
     UnknownType,
     /// A CREATE (or a rename landing on an existing name) replaced a table's prior definition.
     Redefined,
@@ -61,96 +61,42 @@ pub enum NoteKind {
     DuplicateColumn,
     /// An ALTER named a column the model does not have.
     UnknownColumn,
-    /// A DO-block finding: conditional table DDL, unanalyzable dynamic fragments, or a body that
-    /// could not be scanned.
+    /// A DO block changes a table on a condition, or builds DDL from strings.
     DoBlockDdl,
-    /// A `rowdiet:ignore` marker attached to no statement — it exempts nothing.
-    UnusedIgnoreMarker,
-    /// A temporary table — session-lived, no storage debt, not analyzed.
+    /// A temporary table, which lives only as long as its session.
     TempTableSkipped,
-    /// A scanned path matched no SQL files; see [`Note::empty_scan`].
-    EmptyScan,
 }
 
 impl NoteKind {
-    /// Whether a note of this kind means the analysis is degraded — the analyzer could not fully
-    /// account for the input — feeding [`Analysis::degraded`](crate::Analysis::degraded) and the
-    /// gate's `--fail-on-degraded`. Incomplete *tables* are tracked by the `incomplete` flag, not
-    /// here, so kinds that only mark a table incomplete resolve `false`.
-    ///
-    /// The match is deliberately WILDCARD-FREE: adding a `NoteKind` must break compilation here so
-    /// the new kind gets a keep/drop decision — a `_ =>` arm would swallow it silently and dissolve
-    /// the exact enumeration guarantee this exists to provide. The membership is today's shipped
-    /// `--fail-on-degraded` set; growing it is a deliberate behavior change, not a convenience edit.
-    pub fn is_degradation(self) -> bool {
+    fn is_warning(self) -> bool {
         match self {
-            Self::SkippedStatement | Self::EmptyScan => true,
+            Self::SkippedStatement | Self::UnknownType => true,
             Self::AlterUnknownTable
-            | Self::AlterSkippedTable
             | Self::CtasSkipped
             | Self::IncompleteColumns
             | Self::DroppedColumn
-            | Self::UnknownType
             | Self::Redefined
             | Self::DuplicateColumn
             | Self::UnknownColumn
             | Self::DoBlockDdl
-            | Self::UnusedIgnoreMarker
             | Self::TempTableSkipped => false,
         }
     }
 }
 
-/// The kind's stable tag — the same word the serde representation carries
-/// (`skipped_statement`, `empty_scan`, …), so logs and JSON name note kinds identically.
-/// Renderers may still label kinds with their own shorter vocabulary.
-impl std::fmt::Display for NoteKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let tag = match self {
-            Self::SkippedStatement => "skipped_statement",
-            Self::AlterUnknownTable => "alter_unknown_table",
-            Self::AlterSkippedTable => "alter_skipped_table",
-            Self::CtasSkipped => "ctas_skipped",
-            Self::IncompleteColumns => "incomplete_columns",
-            Self::DroppedColumn => "dropped_column",
-            Self::UnknownType => "unknown_type",
-            Self::Redefined => "redefined",
-            Self::DuplicateColumn => "duplicate_column",
-            Self::UnknownColumn => "unknown_column",
-            Self::DoBlockDdl => "do_block_ddl",
-            Self::UnusedIgnoreMarker => "unused_ignore_marker",
-            Self::TempTableSkipped => "temp_table_skipped",
-            Self::EmptyScan => "empty_scan",
-        };
-        f.write_str(tag)
-    }
-}
-
-/// One analysis finding — the loud-degradation channel the module doc promises.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+/// Something that limits the analysis, or that explains a number in it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
 pub struct Note {
-    /// The statement (or path) the finding points at.
+    /// The statement that caused it.
     pub origin: Origin,
-    /// Category for renderers and gates.
+    /// What it is about.
     pub kind: NoteKind,
+    /// Whether the report prints it, because something in a new migration was not checked, or only
+    /// by a guess. The other notes are for readers of the JSON.
+    pub warning: bool,
     /// Ready-to-print explanation.
     pub detail: String,
-}
-
-impl Note {
-    /// Path-level note for a scan that matched no SQL files. Line 0 means "no line to point
-    /// at" — renderers show the bare path.
-    pub fn empty_scan(path: &str) -> Self {
-        Self {
-            origin: Origin {
-                source: path.to_string(),
-                line: 0,
-            },
-            kind: NoteKind::EmptyScan,
-            detail: "no SQL files found under this path — nothing was analyzed".to_string(),
-        }
-    }
 }
 
 /// A column after folding: resolved storage class plus the strings reports need.
@@ -164,10 +110,15 @@ pub struct FoldedColumn {
     pub type_display: String,
     /// Resolved storage class for the layout walk.
     pub kind: ColumnKind,
-    /// False when the type resolved by fallback ([`NoteKind::UnknownType`]).
-    pub known_type: bool,
     /// Declared or implied NOT NULL (explicit, PRIMARY KEY, identity, serial).
     pub not_null: bool,
+    /// Computed from other columns.
+    pub generated: bool,
+    /// The statement of the current migration that added the column. None for older columns, for
+    /// those copied from another table, and when the statement carries `rowdiet:ignore`.
+    pub(crate) added_by: Option<Origin>,
+    /// The number of its slot. A dropped column keeps its own.
+    slot: usize,
 }
 
 /// One table's modeled state after the replay — what [`Folder::finish`] hands to reporting.
@@ -175,130 +126,367 @@ pub struct FoldedColumn {
 pub struct FoldedTable {
     /// Name as written (tracks renames).
     pub display: String,
-    /// Fold key: case-folded, qualification kept — the identity ALTERs address and baselines
-    /// key on.
+    /// Fold key: case-folded, qualification kept. The identity that ALTERs address.
     pub key: String,
     /// The statement that created the table (the latest CREATE when redefined).
     pub origin: Origin,
-    /// Statements that changed the table after creation (consecutive duplicates collapsed).
-    pub altered_in: Vec<Origin>,
-    /// The creating statement carried `rowdiet:ignore` — listed, but exempt from gating.
+    /// The creating statement carried `rowdiet:ignore`.
     pub ignored: bool,
     /// The model is known partial: skipped or unexpanded DDL touched this table.
     pub incomplete: bool,
+    /// Slots in front of which there may be more columns, from changes that cannot be read.
+    unread: Vec<usize>,
     /// Live columns in physical order.
     pub columns: Vec<FoldedColumn>,
     /// Columns dropped over the series. Postgres keeps dropped attributes (attisdropped), so
     /// every row written after the drop stores a NULL for each — the null bitmap is present
     /// and sized by the ORIGINAL attribute count. Layout math must include that header cost.
     pub dropped_count: usize,
+    /// Counts the tables in creation order; survives a rename.
+    id: usize,
+    /// It has a readable CREATE. Without one it holds the columns that the migrations add to it.
+    created: bool,
+    stage: Stage,
+}
+
+/// What the current migration did to a table so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Created it, so its first known column starts the row.
+    Created,
+    /// Changed what its rows store.
+    Changed,
+    /// Only dropped columns.
+    Shrunk,
+    /// Left its rows alone.
+    Settled,
+}
+
+impl FoldedTable {
+    fn next_slot(&self) -> usize {
+        self.columns.len() + self.dropped_count
+    }
+
+    fn push(&mut self, mut column: FoldedColumn) {
+        column.slot = self.next_slot();
+        self.columns.push(column);
+        self.change();
+    }
+
+    /// Something changes the table in a way that cannot be read.
+    fn lose_track(&mut self) {
+        self.incomplete = true;
+        self.unread.push(self.next_slot());
+        self.change();
+    }
+
+    fn change(&mut self) {
+        if self.stage != Stage::Created {
+            self.stage = Stage::Changed;
+        }
+    }
+
+    /// A better order for these neighbouring columns, by what their slots and those behind them hold
+    /// now.
+    fn better_order(&self, run: &[FoldedColumn], place: Place) -> Option<Reorder> {
+        let last = run.last()?.slot;
+        let unread = self.unread.iter().map(|&slot| (slot, MAYBE_COLUMNS));
+        let columns = self.columns.iter().map(|column| (column.slot, column.kind));
+        let mut behind: Vec<(usize, ColumnKind)> = unread.chain(columns).filter(|&(slot, _)| slot > last).collect();
+        behind.sort_by_key(|&(slot, _)| slot);
+        let behind: Vec<ColumnKind> = behind.into_iter().map(|(_, kind)| kind).collect();
+        let now = |column: &FoldedColumn| self.columns.iter().find(|now| now.slot == column.slot);
+        let run: Vec<ColumnKind> = run
+            .iter()
+            .map(|column| now(column).map_or(DROPPED, |now| now.kind))
+            .collect();
+        layout::better_order(&run, &behind, place)
+    }
+
+    /// End a migration that changed the table. Orders to improve from earlier ones are judged again, and
+    /// what this one added joins them, in one block per run without other columns in between.
+    fn settle(&mut self, additions: &mut Vec<Addition>) {
+        // An order that is fine stays so: nothing that comes later can turn a green migration red.
+        for addition in additions
+            .iter_mut()
+            .filter(|addition| addition.table_id == self.id && addition.better.is_some())
+        {
+            if let (Place::Appended(end), true) = (&mut addition.place, addition.front_known) {
+                let first = addition.columns[0].slot;
+                let front = self.columns.iter().filter(|column| column.slot < first);
+                *end = walk(front.map(|column| column.kind), Offsets::ROW_START).end;
+            }
+            let better = self.better_order(&addition.columns, addition.place);
+            // A file that only drops columns can be an undo file that its name does not give away.
+            if better.is_some() || self.stage == Stage::Changed {
+                addition.better = better;
+            }
+        }
+        let mut new_table = self.stage == Stage::Created;
+        let mut end = if self.incomplete {
+            Offsets::ANYWHERE
+        } else {
+            Offsets::ROW_START
+        };
+        // An ALTER TABLE adds its columns one by one, so a generated one has to come after those it uses.
+        let depends = |column: &FoldedColumn| column.generated && column.added_by.as_ref() != Some(&self.origin);
+        let unread = |a: usize, b: usize| self.unread.iter().any(|slot| (a + 1..=b).contains(slot));
+        for run in self
+            .columns
+            .chunk_by(|a, b| a.added_by.is_some() == b.added_by.is_some() && !depends(b) && !unread(a.slot, b.slot))
+        {
+            if let Some(origin) = &run[0].added_by {
+                let place = if new_table {
+                    Place::NewTable
+                } else {
+                    Place::Appended(end)
+                };
+                additions.push(Addition {
+                    table: self.display.clone(),
+                    table_id: self.id,
+                    origin: origin.clone(),
+                    place,
+                    front_known: !self.incomplete,
+                    columns: run.to_vec(),
+                    better: self.better_order(run, place),
+                    used_by_position: Vec::new(),
+                });
+            }
+            new_table = false;
+            if !self.incomplete {
+                end = walk(run.iter().map(|column| column.kind), end).end;
+            }
+        }
+        for column in &mut self.columns {
+            column.added_by = None;
+        }
+        self.stage = Stage::Settled;
+    }
+}
+
+/// Neighbouring columns that one migration adds to one table, as they stand when it ends.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Addition {
+    /// The table, as written.
+    pub table: String,
+    table_id: usize,
+    /// The statement that added the first of the columns.
+    pub origin: Origin,
+    /// Where the columns stand in the row.
+    pub place: Place,
+    /// Every column in front of them was known when the migration ended.
+    front_known: bool,
+    /// The columns, in physical order.
+    pub columns: Vec<FoldedColumn>,
+    /// The order that would be better, both when the migration ends and after each later one that adds columns
+    /// to the table or changes them.
+    pub better: Option<Reorder>,
+    /// The later statements that use the columns of the table by position, each behind the parts that need
+    /// column names.
+    pub used_by_position: Vec<(&'static str, Origin)>,
+}
+
+/// A statement that uses the columns of a table by position.
+#[derive(Debug)]
+struct PositionalUse {
+    table_id: usize,
+    /// How many slots the table had then.
+    slots: usize,
+    part: &'static str,
+    origin: Origin,
+}
+
+/// What a replay leaves behind; see [`Folder::finish`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Folded {
+    /// What the new migrations add, in their order. It stays when a later one drops the table, because that
+    /// can be an undo file that its name does not give away.
+    pub additions: Vec<Addition>,
+    /// The tables that are left, in creation order. A redefinition re-positions its table.
+    pub tables: Vec<FoldedTable>,
+    /// Every note, in encounter order.
+    pub notes: Vec<Note>,
+    /// The files with a warning, also those that only repeat an unknown type.
+    pub warned: BTreeSet<String>,
 }
 
 /// The replay state machine: feed each statement through [`Self::apply`] (parsed) or
-/// [`Self::skipped`] (not), in version order, then [`Self::finish`].
+/// [`Self::skipped`] (not), in version order, between [`Self::start_migration`] and
+/// [`Self::end_migration`], then [`Self::finish`].
 #[derive(Debug)]
 pub struct Folder {
     catalog: Catalog,
-    order: Vec<String>,
     tables: BTreeMap<String, FoldedTable>,
-    ghosts: BTreeSet<String>,
+    next_id: usize,
+    /// The temporary tables of the current migration, which hide others of the same name.
+    temporary: BTreeSet<String>,
+    additions: Vec<Addition>,
+    /// Where the additions of the current migration begin.
+    first_addition: usize,
+    /// What the current migration uses by position.
+    positional: Vec<PositionalUse>,
+    /// The current migration is to be judged.
+    new: bool,
+    /// So is the current statement; `rowdiet:ignore` turns this off.
+    judging: bool,
     notes: Vec<Note>,
+    warned: BTreeSet<String>,
     unknown_types_noted: BTreeSet<String>,
 }
 
 impl Folder {
     /// A folder with an empty model; `assume` seeds the type catalog's user layer.
-    pub fn new(assume: BTreeMap<String, AssumedKind>) -> Self {
+    pub fn new(assume: BTreeMap<String, ColumnKind>) -> Self {
         Self {
             catalog: Catalog::new(assume),
-            order: Vec::new(),
             tables: BTreeMap::new(),
-            ghosts: BTreeSet::new(),
+            next_id: 0,
+            temporary: BTreeSet::new(),
+            additions: Vec::new(),
+            first_addition: 0,
+            positional: Vec::new(),
+            new: true,
+            judging: true,
             notes: Vec::new(),
+            warned: BTreeSet::new(),
             unknown_types_noted: BTreeSet::new(),
         }
     }
 
-    /// Fold one parsed statement's ops, in order. `ignore_marker` says the statement carried
-    /// `rowdiet:ignore` — a table it creates is marked ignored.
-    pub fn apply(&mut self, ops: Vec<DdlOp>, origin: &Origin, ignore_marker: bool) {
+    /// Open the next migration. One that is not `new` shapes the tables, but has no additions and
+    /// leaves no notes.
+    pub fn start_migration(&mut self, new: bool) {
+        self.new = new;
+        self.judging = new;
+        self.temporary.clear();
+        self.first_addition = self.additions.len();
+    }
+
+    /// Fold one parsed statement's ops. `ignored` says the statement carries `rowdiet:ignore`: the
+    /// columns it adds are in no [`Addition`], and it leaves no notes.
+    pub fn apply(&mut self, mut ops: Vec<DdlOp>, origin: &Origin, ignored: bool) {
+        // Whatever their written order, one ALTER TABLE drops columns before it adds any.
+        ops.sort_by_key(|op| !matches!(op, DdlOp::DropColumn { .. }));
+        self.judging = self.new && !ignored;
         for op in ops {
-            self.apply_one(op, origin, ignore_marker);
+            self.apply_one(op, origin, ignored);
+        }
+        self.judging = self.new;
+    }
+
+    /// Fold an op out of a DO block as if it ran, because the condition around it tests what it needs.
+    /// The table is only partly known from here on.
+    pub fn apply_conditional(&mut self, mut op: DdlOp, origin: &Origin, ignored: bool) {
+        match &mut op {
+            DdlOp::CreateTable(CreateTable {
+                if_not_exists: tested, ..
+            })
+            | DdlOp::AddColumn {
+                if_not_exists: tested, ..
+            }
+            | DdlOp::DropColumn { if_exists: tested, .. }
+            | DdlOp::DropTable { if_exists: tested, .. } => *tested = true,
+            _ => {}
+        }
+        let table = op.changed_table().filter(|table| !self.is_temporary(table)).cloned();
+        self.apply(vec![op], origin, ignored);
+        if let Some(table) = table {
+            if let Some(entry) = self.tables.get_mut(table.table_key()) {
+                entry.incomplete = true;
+            }
+            if !ignored {
+                let detail = format!(
+                    "a DO block changes {} on a condition, so the table is only partly known",
+                    table.display
+                );
+                self.note(origin, NoteKind::DoBlockDdl, detail);
+            }
         }
     }
 
-    /// Record an unparseable statement: loud note, plus best-effort impact tracking so tables
-    /// touched by the skipped DDL are flagged incomplete rather than silently wrong.
-    pub fn skipped(&mut self, origin: &Origin, error: String, sniff: Option<Sniff>) {
-        let detail = match &sniff {
-            Some(Sniff::AlterTable(t)) => format!("statement skipped (targets table {t}): {error}"),
-            Some(Sniff::CreateTable(t)) => {
-                format!("statement skipped (creates table {t} — table not analyzed): {error}")
+    /// The parts of a statement use the columns of these tables by position.
+    pub fn used_by_position(&mut self, uses: &[(&'static str, RawName)], origin: &Origin) {
+        for (part, name) in uses {
+            let table = self.tables.get(name.table_key()).filter(|_| !self.is_temporary(name));
+            self.positional.extend(table.map(|table| PositionalUse {
+                table_id: table.id,
+                slots: table.next_slot(),
+                part,
+                origin: origin.clone(),
+            }));
+        }
+    }
+
+    /// End the migration, and record what it added.
+    pub fn end_migration(&mut self) {
+        for table in self.tables.values_mut().filter(|table| table.stage != Stage::Settled) {
+            table.settle(&mut self.additions);
+        }
+        self.additions[self.first_addition..].sort_by_key(|addition| addition.origin.line);
+        for used in std::mem::take(&mut self.positional) {
+            for addition in &mut self.additions {
+                if addition.table_id == used.table_id && addition.columns[0].slot < used.slots {
+                    addition.used_by_position.push((used.part, used.origin.clone()));
+                }
             }
-            None => format!("statement skipped: {error}"),
+        }
+    }
+
+    /// Record a statement that did not parse. Only one that creates or alters a table matters:
+    /// that table is incomplete from here on.
+    pub fn skipped(&mut self, origin: &Origin, error: &str, sniff: Option<Sniff>, ignored: bool) {
+        let detail = match sniff {
+            Some(Sniff::CreateTable(table)) => {
+                self.known_or_stand_in(&table, origin).incomplete = true;
+                let name = table.display;
+                format!("table {name} is not checked, its CREATE TABLE cannot be read: {error}")
+            }
+            Some(Sniff::AlterTable(table)) if self.is_temporary(&table) => return,
+            Some(Sniff::AlterTable(table)) => {
+                self.known_or_stand_in(&table, origin).lose_track();
+                let name = table.display;
+                format!("a change to table {name} is not checked, it cannot be read: {error}")
+            }
+            None => return,
         };
-        match sniff {
-            Some(Sniff::AlterTable(key)) => {
-                if let Some(table) = self.tables.get_mut(&key) {
-                    table.incomplete = true;
-                }
-            }
-            Some(Sniff::CreateTable(key)) => {
-                self.ghosts.insert(key);
-            }
-            None => {}
+        if !ignored {
+            self.note(origin, NoteKind::SkippedStatement, detail);
         }
-        self.note(origin, NoteKind::SkippedStatement, detail);
     }
 
-    /// End the replay: surviving tables in creation order (a redefinition re-positions its
-    /// table), plus every note recorded.
-    pub fn finish(self) -> (Vec<FoldedTable>, Vec<Note>) {
-        let mut tables = self.tables;
-        let list = self.order.iter().filter_map(|key| tables.remove(key)).collect();
-        (list, self.notes)
+    /// End the replay.
+    pub fn finish(self) -> Folded {
+        let mut tables: Vec<FoldedTable> = self.tables.into_values().filter(|table| table.created).collect();
+        tables.sort_by_key(|table| table.id);
+        Folded {
+            additions: self.additions,
+            tables,
+            notes: self.notes,
+            warned: self.warned,
+        }
     }
 
-    fn apply_one(&mut self, op: DdlOp, origin: &Origin, ignore_marker: bool) {
+    /// Whether the name stands for a temporary table.
+    fn is_temporary(&self, name: &RawName) -> bool {
+        self.temporary.contains(&name.key)
+    }
+
+    fn apply_one(&mut self, op: DdlOp, origin: &Origin, ignored: bool) {
+        if op.altered_table().is_some_and(|table| self.is_temporary(table)) {
+            return;
+        }
         match op {
-            DdlOp::CreateTable {
-                name,
-                columns,
-                pk_columns,
-                if_not_exists,
-                is_ctas,
-                incomplete_columns,
-                temporary,
-                partition_of,
-                like_source,
-            } => {
-                if temporary {
-                    self.temp_table_skipped(&name.display, origin);
-                } else {
-                    self.create_table(
-                        name,
-                        columns,
-                        pk_columns,
-                        if_not_exists,
-                        is_ctas,
-                        incomplete_columns,
-                        partition_of,
-                        like_source,
-                        origin,
-                        ignore_marker,
-                    );
-                }
-            }
+            DdlOp::CreateTable(table) => self.create_table(table, origin, ignored),
             DdlOp::AddColumn {
                 table,
                 column,
                 if_not_exists,
             } => self.add_column(table, column, if_not_exists, origin),
-            DdlOp::DropColumns {
+            DdlOp::DropColumn {
                 table,
-                columns,
+                column,
                 if_exists,
-            } => self.drop_columns(table, columns, if_exists, origin),
+            } => self.drop_column(table, column, if_exists, origin),
             DdlOp::RenameColumn { table, old, new } => self.rename_column(table, old, new, origin),
             DdlOp::RenameTable { table, new } => self.rename_table(table, new, origin),
             DdlOp::SetColumnType {
@@ -307,137 +495,94 @@ impl Folder {
                 type_ref,
             } => self.set_column_type(table, column, type_ref, origin),
             DdlOp::SetNotNull { table, column, value } => self.set_not_null(table, column, value, origin),
-            DdlOp::DropTables { names, if_exists } => self.drop_tables(names, if_exists, origin),
-            DdlOp::CreateEnum { name } => self.catalog.define_enum(name.key),
-            DdlOp::CreateComposite { name } => self.catalog.define_composite(name.key),
-            DdlOp::CreateRange { name, subtype } => self.catalog.define_range(name.key, subtype.as_ref()),
-            DdlOp::CreateBase { name } => self.catalog.define_shell(name.key),
-            DdlOp::CreateDomain { name, base } => self.catalog.define_domain(name.key, &base),
-            DdlOp::DropTypes { names } => {
-                for name in names {
-                    self.catalog.drop_type(&name.key);
-                }
-            }
-            DdlOp::RenameType { name, new } => self.catalog.rename_type(&name.key, new.key),
-            DdlOp::Irrelevant => {}
+            DdlOp::DropTable { name, if_exists } => self.drop_table(name, if_exists, origin),
+            DdlOp::CreateEnum { name } => self.catalog.define_enum(name),
+            DdlOp::CreateComposite { name } => self.catalog.define_composite(name),
+            DdlOp::CreateRange { name, subtype } => self.catalog.define_range(name, subtype.as_ref()),
+            DdlOp::CreateDomain { name, base } => self.catalog.define_domain(name, &base),
+            DdlOp::DropType { name } => self.catalog.drop_type(&name),
+            DdlOp::RenameType { name, new } => self.catalog.rename_type(&name, new),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn create_table(
-        &mut self,
-        name: RawName,
-        columns: Vec<RawColumn>,
-        pk_columns: Vec<String>,
-        if_not_exists: bool,
-        is_ctas: bool,
-        incomplete_columns: bool,
-        partition_of: Option<RawName>,
-        like_source: Option<RawName>,
-        origin: &Origin,
-        ignore_marker: bool,
-    ) {
-        if is_ctas {
+    fn create_table(&mut self, create: CreateTable, origin: &Origin, ignored: bool) {
+        let name = create.name;
+        if create.temporary || name.key.starts_with("pg_temp.") {
+            let detail = format!("table {} is temporary, so its columns do not count", name.display);
+            self.note(origin, NoteKind::TempTableSkipped, detail);
+            self.temporary.insert(name.key);
+            return;
+        }
+        let key = name.table_key().to_string();
+        let exists = self.tables.get(&key).is_some_and(|table| table.created);
+        if exists && create.if_not_exists {
+            return;
+        }
+        if create.is_ctas {
             let detail = format!(
-                "CREATE TABLE {} AS SELECT — column set unknown statically, table not analyzed",
+                "table {}: the columns of CREATE TABLE AS SELECT are unknown",
                 name.display
             );
             self.note(origin, NoteKind::CtasSkipped, detail);
-            self.ghosts.insert(name.key);
+            self.make_room(&key);
+            self.known_or_stand_in(&name, origin);
             return;
         }
-        if self.tables.contains_key(&name.key) {
-            if if_not_exists {
-                return;
-            }
+        if exists {
             self.note(
                 origin,
                 NoteKind::Redefined,
-                format!("table {} redefined — replacing prior definition", name.display),
+                format!("table {} redefined, replacing the prior definition", name.display),
             );
-            self.order.retain(|key| key != &name.key);
         }
-        if incomplete_columns {
+        if create.incomplete_columns {
             let detail = format!(
-                "table {}: column list incomplete (LIKE / INHERITS / typed-table clause not expanded)",
+                "table {}: INHERITS, OF, or a LIKE next to other columns gives it columns that are unknown",
                 name.display
             );
             self.note(origin, NoteKind::IncompleteColumns, detail);
         }
-        // A partition child's physical layout is its parent's, verbatim (children cannot add
-        // columns) — inherit the parent's modeled columns when the parent is in the set.
-        let mut incomplete = incomplete_columns;
-        let mut inherited: Vec<FoldedColumn> = Vec::new();
-        let mut inherited_dropped = 0usize;
-        if let Some(parent) = &partition_of {
-            match self.tables.get(&parent.key) {
-                Some(parent_table) => {
-                    inherited.clone_from(&parent_table.columns);
-                    // Children share the parent's attribute numbering, dropped slots included.
-                    inherited_dropped = parent_table.dropped_count;
-                    incomplete = incomplete || parent_table.incomplete;
-                }
-                None => {
-                    let detail = format!(
-                        "table {}: PARTITION OF {} — parent not in the analyzed set, child not modeled",
-                        name.display, parent.display
-                    );
-                    self.note(origin, NoteKind::IncompleteColumns, detail);
-                    incomplete = true;
-                }
-            }
-        } else if let Some(source) = &like_source {
-            // Plain `(LIKE source)` reproduces the source's column names, types, and NOT-NULL, so
-            // the copy's physical layout is the source's — expand it when the source is a known
-            // table and nothing was declared alongside the LIKE. A LIKE mixed with explicit
-            // columns loses its positional order across backends, so it stays incomplete.
-            if columns.is_empty() {
-                match self.tables.get(&source.key) {
-                    Some(src) => {
-                        inherited.clone_from(&src.columns);
-                        inherited_dropped = src.dropped_count;
-                        incomplete = incomplete || src.incomplete;
-                    }
-                    None => {
-                        let detail = format!(
-                            "table {}: LIKE {} — source not in the analyzed set, columns not expanded",
-                            name.display, source.display
-                        );
-                        self.note(origin, NoteKind::IncompleteColumns, detail);
-                        incomplete = true;
-                    }
-                }
-            } else {
-                let detail = format!(
-                    "table {}: LIKE {} combined with explicit columns — not expanded",
-                    name.display, source.display
-                );
-                self.note(origin, NoteKind::IncompleteColumns, detail);
-                incomplete = true;
-            }
-        }
         let mut table = FoldedTable {
             display: name.display,
-            key: name.key.clone(),
+            key: key.clone(),
             origin: origin.clone(),
-            altered_in: Vec::new(),
-            ignored: ignore_marker,
-            incomplete,
-            columns: inherited,
-            dropped_count: inherited_dropped,
+            unread: Vec::new(),
+            ignored,
+            incomplete: create.incomplete_columns,
+            columns: Vec::new(),
+            dropped_count: 0,
+            id: self.new_id(),
+            created: true,
+            stage: Stage::Created,
         };
-        let mut seen: std::collections::HashSet<String> = table.columns.iter().map(|c| c.key.clone()).collect();
-        for raw in columns {
-            let mut column = self.resolve_column(raw, origin);
-            if pk_columns.contains(&column.key) {
-                column.not_null = true;
+        if let Some(source) = &create.copy_of {
+            let known = self.tables.get(source.table_key());
+            if let Some(known) = known.filter(|_| !self.is_temporary(source)) {
+                // The live columns, without slots for the dropped ones.
+                for column in &known.columns {
+                    table.push(FoldedColumn {
+                        added_by: None,
+                        ..column.clone()
+                    });
+                }
+                table.incomplete |= known.incomplete;
+            } else {
+                let detail = format!(
+                    "table {}: its columns are unknown, because no migration creates {}",
+                    table.display, source.display
+                );
+                self.note(origin, NoteKind::IncompleteColumns, detail);
+                table.incomplete = true;
             }
+        }
+        let mut seen = BTreeSet::new();
+        for raw in create.columns {
+            let column = self.resolve_column(raw, origin);
             // Postgres rejects the whole statement over a repeated name, so a layout modeled
-            // from it describes no applyable table: keep the first occurrence, say so, and
-            // flag the table so `--fail-on-degraded` can gate on it.
+            // from it describes no applyable table: keep the first occurrence and say so.
             if !seen.insert(column.key.clone()) {
                 let detail = format!(
-                    "table {}: column {} specified more than once — Postgres rejects this \
+                    "table {}: column {} specified more than once, Postgres rejects this \
                      statement; first occurrence kept",
                     table.display, column.display
                 );
@@ -445,19 +590,30 @@ impl Folder {
                 table.incomplete = true;
                 continue;
             }
-            table.columns.push(column);
+            table.push(column);
         }
-        self.ghosts.remove(&name.key);
-        self.order.push(name.key.clone());
-        self.tables.insert(name.key, table);
+        if table.incomplete {
+            table.stage = Stage::Settled;
+        } else if self.judging && create.copy_of.is_none() {
+            for column in &mut table.columns {
+                column.added_by = Some(origin.clone());
+            }
+        }
+        self.make_room(&key);
+        self.tables.insert(key, table);
+    }
+
+    /// Another table gets this name. What the current migration added to the old one still counts,
+    /// because it can live in another schema.
+    fn make_room(&mut self, key: &str) {
+        if let Some(mut table) = self.tables.remove(key) {
+            table.settle(&mut self.additions);
+        }
     }
 
     fn add_column(&mut self, table: RawName, column: RawColumn, if_not_exists: bool, origin: &Origin) {
-        if !self.require_table(&table, origin) {
-            return;
-        }
-        let duplicate = self.tables[&table.key].columns.iter().any(|c| c.key == column.key);
-        if duplicate {
+        let entry = self.altered_table(&table, origin);
+        if entry.columns.iter().any(|c| c.key == column.key) {
             if !if_not_exists {
                 let detail = format!(
                     "ALTER TABLE {} ADD COLUMN {}: column already exists",
@@ -467,58 +623,53 @@ impl Folder {
             }
             return;
         }
-        let folded = self.resolve_column(column, origin);
-        let entry = self.tables.get_mut(&table.key).expect("checked above");
-        entry.columns.push(folded);
-        mark_altered(entry, origin);
+        let mut folded = self.resolve_column(column, origin);
+        folded.added_by = self.judging.then(|| origin.clone());
+        let entry = self.altered_table(&table, origin);
+        entry.push(folded);
     }
 
-    fn drop_columns(&mut self, table: RawName, columns: Vec<String>, if_exists: bool, origin: &Origin) {
-        if !self.require_table(&table, origin) {
-            return;
-        }
-        for column in columns {
-            let entry = self.tables.get_mut(&table.key).expect("checked above");
-            let existed = entry.columns.iter().any(|c| c.key == column);
-            if existed {
-                entry.columns.retain(|c| c.key != column);
-                entry.dropped_count += 1;
-                mark_altered(entry, origin);
-                let detail = format!(
-                    "table {}: column {column} dropped — Postgres keeps the attribute slot, so \
-                     every row written from now on carries a null bitmap sized by the original \
-                     column count (included in the footprint below)",
-                    table.display
-                );
-                self.note(origin, NoteKind::DroppedColumn, detail);
-            } else if !if_exists {
-                self.unknown_column(&table, &column, origin);
+    fn drop_column(&mut self, table: RawName, column: String, if_exists: bool, origin: &Origin) {
+        let entry = self.altered_table(&table, origin);
+        let existed = entry.columns.iter().any(|c| c.key == column);
+        if existed {
+            entry.columns.retain(|c| c.key != column);
+            entry.dropped_count += 1;
+            if entry.stage == Stage::Settled {
+                entry.stage = Stage::Shrunk;
             }
+            let detail = format!(
+                "table {}: column {column} dropped, Postgres keeps the attribute slot, so \
+                 every row written from now on carries a null bitmap sized by the original \
+                 column count (included in the footprint)",
+                table.display
+            );
+            self.note(origin, NoteKind::DroppedColumn, detail);
+        } else if !if_exists {
+            self.unknown_column(&table, &column, origin);
         }
     }
 
     fn rename_column(&mut self, table: RawName, old: String, new: String, origin: &Origin) {
-        if !self.require_table(&table, origin) {
-            return;
-        }
-        let entry = self.tables.get_mut(&table.key).expect("checked above");
+        let entry = self.altered_table(&table, origin);
         match entry.columns.iter_mut().find(|c| c.key == old) {
             Some(column) => {
-                column.key.clone_from(&new);
-                column.display = new;
-                mark_altered(entry, origin);
+                column.display = spelled(&new);
+                column.key = new;
             }
             None => self.unknown_column(&table, &old, origin),
         }
     }
 
     fn rename_table(&mut self, table: RawName, new: RawName, origin: &Origin) {
-        if !self.require_table(&table, origin) {
+        // With IF EXISTS the table may be missing because it has its new name already.
+        let Some(mut entry) = self.tables.remove(table.table_key()) else {
+            self.unknown_table(&table, origin);
             return;
-        }
+        };
         // Postgres would reject a rename onto an existing name; replaying it here replaces the
         // target, which must not happen in silence.
-        if new.key != table.key && self.tables.contains_key(&new.key) {
+        if self.tables.contains_key(new.table_key()) {
             self.note(
                 origin,
                 NoteKind::Redefined,
@@ -528,167 +679,158 @@ impl Folder {
                     table.display, new.display
                 ),
             );
-            self.order.retain(|key| key != &new.key);
+            self.make_room(new.table_key());
         }
-        let mut entry = self.tables.remove(&table.key).expect("checked above");
-        entry.key.clone_from(&new.key);
+        entry.key = new.table_key().to_string();
         entry.display = new.display;
-        mark_altered(&mut entry, origin);
-        for slot in &mut self.order {
-            if slot == &table.key {
-                slot.clone_from(&new.key);
-            }
-        }
-        self.tables.insert(new.key, entry);
+        self.tables.insert(entry.key.clone(), entry);
     }
 
     fn set_column_type(&mut self, table: RawName, column: String, type_ref: TypeRef, origin: &Origin) {
-        if !self.require_table(&table, origin) {
-            return;
-        }
-        let resolved = self.resolve_type(&type_ref, origin);
-        let entry = self.tables.get_mut(&table.key).expect("checked above");
+        let kind = self.resolve_type(&type_ref, origin);
+        let entry = self.altered_table(&table, origin);
         match entry.columns.iter_mut().find(|c| c.key == column) {
             Some(col) => {
-                col.kind = resolved.kind;
-                col.known_type = resolved.known;
+                col.kind = kind;
                 col.type_display = type_ref.display;
-                mark_altered(entry, origin);
+                entry.change();
             }
             None => self.unknown_column(&table, &column, origin),
         }
     }
 
     fn set_not_null(&mut self, table: RawName, column: String, value: bool, origin: &Origin) {
-        if !self.require_table(&table, origin) {
-            return;
-        }
-        let entry = self.tables.get_mut(&table.key).expect("checked above");
+        let entry = self.altered_table(&table, origin);
         match entry.columns.iter_mut().find(|c| c.key == column) {
             Some(col) => {
                 col.not_null = value;
-                mark_altered(entry, origin);
             }
             None => self.unknown_column(&table, &column, origin),
         }
     }
 
-    fn drop_tables(&mut self, names: Vec<RawName>, if_exists: bool, origin: &Origin) {
-        for name in names {
-            let existed = self.tables.remove(&name.key).is_some();
-            self.order.retain(|key| key != &name.key);
-            let was_ghost = self.ghosts.remove(&name.key);
-            if !existed && !was_ghost && !if_exists {
-                let detail = format!("DROP TABLE {} — table not created in the analyzed set", name.display);
-                self.note(origin, NoteKind::AlterUnknownTable, detail);
-            }
+    fn drop_table(&mut self, name: RawName, if_exists: bool, origin: &Origin) {
+        if self.temporary.remove(&name.key) {
+            return;
         }
-    }
-
-    /// True if the table is in the model; otherwise records why it is not analyzable.
-    fn require_table(&mut self, table: &RawName, origin: &Origin) -> bool {
-        if self.tables.contains_key(&table.key) {
-            return true;
-        }
-        if self.ghosts.contains(&table.key) {
-            let detail = format!(
-                "ALTER TABLE {} — its CREATE was skipped, table not analyzed",
-                table.display
-            );
-            self.note(origin, NoteKind::AlterSkippedTable, detail);
-        } else {
-            let detail = format!(
-                "ALTER TABLE {} — table not created in the analyzed set (pre-existing schema?), appended columns not modeled",
-                table.display
-            );
+        if self.tables.remove(name.table_key()).is_none() && !if_exists {
+            let detail = format!("DROP TABLE {}: no migration creates this table", name.display);
             self.note(origin, NoteKind::AlterUnknownTable, detail);
         }
-        false
     }
 
-    /// True if `key` (a fold key) currently names a modeled table.
-    pub fn has_table(&self, key: &str) -> bool {
-        self.tables.contains_key(key)
-    }
-
-    /// Table DDL found inside a DO body: execution is conditional, so it is never folded — the
-    /// table (when known) is marked incomplete and the finding surfaces as a note.
-    pub fn conditional_table_ddl(&mut self, table: &RawName, verb: &str, origin: &Origin) {
-        if let Some(entry) = self.tables.get_mut(&table.key) {
-            entry.incomplete = true;
+    /// The table an ALTER names, with a note when the analyzed files do not create it.
+    fn altered_table(&mut self, name: &RawName, origin: &Origin) -> &mut FoldedTable {
+        if !self.tables.contains_key(name.table_key()) {
+            self.unknown_table(name, origin);
         }
-        let detail = format!("DO block: {verb} {} — conditional execution, not folded", table.display);
-        self.note(origin, NoteKind::DoBlockDdl, detail);
+        self.known_or_stand_in(name, origin)
     }
 
-    /// Record a [`NoteKind::DoBlockDdl`] note with caller-supplied detail.
-    pub fn do_block_note(&mut self, origin: &Origin, detail: String) {
-        self.note(origin, NoteKind::DoBlockDdl, detail);
+    fn unknown_table(&mut self, name: &RawName, origin: &Origin) {
+        let detail = format!("ALTER TABLE {}: no migration creates this table", name.display);
+        self.note(origin, NoteKind::AlterUnknownTable, detail);
     }
 
-    /// Note a `rowdiet:ignore` marker that ended up attached to no statement.
-    pub fn unused_ignore_marker(&mut self, origin: &Origin) {
-        self.note(
-            origin,
-            NoteKind::UnusedIgnoreMarker,
-            "rowdiet:ignore is not attached to any statement — place it inside the statement it \
-             should exempt (before its semicolon)"
-                .to_string(),
-        );
+    /// The table `name`, or an empty stand-in: columns added to a table can be judged without
+    /// knowing the older ones.
+    fn known_or_stand_in(&mut self, name: &RawName, origin: &Origin) -> &mut FoldedTable {
+        let id = self.new_id();
+        let key = name.table_key().to_string();
+        self.tables.entry(key.clone()).or_insert_with(|| FoldedTable {
+            display: name.display.clone(),
+            key,
+            origin: origin.clone(),
+            unread: Vec::new(),
+            ignored: false,
+            incomplete: true,
+            columns: Vec::new(),
+            dropped_count: 0,
+            id,
+            created: false,
+            stage: Stage::Settled,
+        })
     }
 
-    /// Note a temporary table that was not analyzed; `name` is its display spelling.
-    pub fn temp_table_skipped(&mut self, name: &str, origin: &Origin) {
-        self.note(
-            origin,
-            NoteKind::TempTableSkipped,
-            format!("temporary table {name} is not analyzed (session-lived, no storage debt)"),
-        );
+    fn new_id(&mut self) -> usize {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// Record a DO block without a body in dollar quotes.
+    pub fn skipped_block(&mut self, origin: &Origin) {
+        let detail = "a DO block is not checked, its body is not in dollar quotes".to_string();
+        self.note(origin, NoteKind::SkippedStatement, detail);
     }
 
     fn unknown_column(&mut self, table: &RawName, column: &str, origin: &Origin) {
+        if self.tables.get(table.table_key()).is_some_and(|table| table.incomplete) {
+            return;
+        }
         let detail = format!("table {}: column {column} not found", table.display);
         self.note(origin, NoteKind::UnknownColumn, detail);
     }
 
     fn resolve_column(&mut self, raw: RawColumn, origin: &Origin) -> FoldedColumn {
-        let resolved = self.resolve_type(&raw.type_ref, origin);
+        let kind = self.resolve_type(&raw.type_ref, origin);
         FoldedColumn {
             display: raw.display,
             key: raw.key,
             type_display: raw.type_ref.display,
-            kind: resolved.kind,
-            known_type: resolved.known,
-            not_null: raw.not_null || resolved.implicit_not_null,
+            kind,
+            not_null: raw.not_null,
+            generated: raw.generated,
+            added_by: None,
+            slot: 0,
         }
     }
 
-    fn resolve_type(&mut self, type_ref: &TypeRef, origin: &Origin) -> Resolved {
-        let resolved = self.catalog.resolve(type_ref);
-        if !resolved.known && self.unknown_types_noted.insert(type_ref.key.clone()) {
-            let detail = format!(
-                "type {} unresolvable from DDL — assumed varlena, int-aligned (teach it via --assume-type or Config.assume)",
-                type_ref.display
-            );
-            self.note(origin, NoteKind::UnknownType, detail);
+    fn resolve_type(&mut self, type_ref: &TypeRef, origin: &Origin) -> ColumnKind {
+        if let Some(kind) = self.catalog.resolve(type_ref) {
+            return kind;
         }
-        resolved
+        if self.judging {
+            self.warned.insert(origin.source.clone());
+            if self.unknown_types_noted.insert(type_ref.key.clone()) {
+                let detail = format!(
+                    "type {} is unknown and counts as text (describe it with --assume-type, with assumeTypes in \
+                     Gradle and Maven, or with Config::assume)",
+                    type_ref.display
+                );
+                self.note(origin, NoteKind::UnknownType, detail);
+            }
+        }
+        UNKNOWN
     }
 
     fn note(&mut self, origin: &Origin, kind: NoteKind, detail: String) {
-        self.notes.push(Note {
-            origin: origin.clone(),
-            kind,
-            detail,
-        });
+        if self.judging {
+            let warning = kind.is_warning();
+            if warning {
+                self.warned.insert(origin.source.clone());
+            }
+            self.notes.push(Note {
+                origin: origin.clone(),
+                kind,
+                warning,
+                detail,
+            });
+        }
     }
 }
 
-fn mark_altered(table: &mut FoldedTable, origin: &Origin) {
-    if table.altered_in.last() != Some(origin) {
-        table.altered_in.push(origin.clone());
-    }
-}
+/// Stands for columns that an unreadable change may have added. It takes no space, and keeps out every
+/// move that would be wrong if one of them needs the widest alignment.
+const MAYBE_COLUMNS: ColumnKind = ColumnKind::Fixed {
+    len: 0,
+    align: Align::Double,
+};
+
+/// A dropped column is NULL in every row to come.
+const DROPPED: ColumnKind = ColumnKind::Fixed {
+    len: 0,
+    align: Align::Char,
+};
 
 #[cfg(test)]
 mod tests;

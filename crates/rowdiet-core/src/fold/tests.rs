@@ -1,6 +1,7 @@
 use super::*;
-use crate::extract;
 use crate::layout::{Align, ColumnKind};
+use crate::tests::kinds;
+use crate::{extract, extract_pgq};
 use std::collections::BTreeMap;
 
 fn origin(line: u32) -> Origin {
@@ -14,12 +15,17 @@ fn folded(statements: &[&str]) -> (Vec<FoldedTable>, Vec<Note>) {
     let mut folder = Folder::new(BTreeMap::new());
     for (i, stmt) in statements.iter().enumerate() {
         let o = origin(i as u32 + 1);
-        match extract::extract(stmt) {
+        match extract_pgq::extract(stmt) {
             Ok(ops) => folder.apply(ops, &o, false),
-            Err(e) => folder.skipped(&o, e, extract::sniff(stmt)),
+            Err(e) => folder.skipped(&o, &e, extract::sniff(stmt), false),
         }
     }
-    folder.finish()
+    let folded = folder.finish();
+    (folded.tables, folded.notes)
+}
+
+fn names(tables: &[FoldedTable]) -> Vec<&str> {
+    tables.iter().map(|table| table.key.as_str()).collect()
 }
 
 #[test]
@@ -33,30 +39,11 @@ fn create_then_adds_append_in_order() {
     assert_eq!(tables.len(), 1);
     let keys: Vec<&str> = tables[0].columns.iter().map(|c| c.key.as_str()).collect();
     assert_eq!(keys, vec!["a", "b", "c", "d"]);
-    assert_eq!(tables[0].altered_in.len(), 2);
-}
-
-#[test]
-fn session_enum_resolves_columns() {
-    let (tables, notes) = folded(&[
-        "CREATE TYPE status AS ENUM ('a','b')",
-        "CREATE TABLE t (s status NOT NULL, id bigint NOT NULL)",
-    ]);
-    assert!(notes.is_empty(), "{notes:?}");
-    assert_eq!(
-        tables[0].columns[0].kind,
-        ColumnKind::Fixed {
-            len: 4,
-            align: Align::Int
-        }
-    );
-    assert!(tables[0].columns[0].known_type);
 }
 
 #[test]
 fn unknown_type_noted_once() {
-    let (tables, notes) = folded(&["CREATE TABLE t (a wat_type, b wat_type)"]);
-    assert!(!tables[0].columns[0].known_type);
+    let (_, notes) = folded(&["CREATE TABLE t (a wat_type, b wat_type)"]);
     assert_eq!(notes.iter().filter(|n| n.kind == NoteKind::UnknownType).count(), 1);
 }
 
@@ -69,21 +56,21 @@ fn alter_unknown_table_notes() {
 }
 
 #[test]
-fn skipped_create_makes_ghost() {
+fn skipped_create_is_noted_once() {
     let (tables, notes) = folded(&[
-        "CREATE TABLE broken (LIKE other INCLUDING ALL)",
+        "CREATE TABLE broken (a int nonsense grammar)",
         "ALTER TABLE broken ADD COLUMN a int",
+        "ALTER TABLE broken DROP COLUMN b",
+        "DROP TABLE broken",
     ]);
     assert!(tables.is_empty());
-    assert_eq!(notes[0].kind, NoteKind::SkippedStatement);
-    assert_eq!(notes[1].kind, NoteKind::AlterSkippedTable);
+    assert_eq!(kinds(&notes), [NoteKind::SkippedStatement]);
 }
 
 #[test]
-fn skipped_alter_marks_incomplete() {
-    let (tables, notes) = folded(&["CREATE TABLE t (a int)", "ALTER TABLE t nonsense grammar here"]);
-    assert!(tables[0].incomplete);
-    assert!(notes.iter().any(|n| n.kind == NoteKind::SkippedStatement));
+fn skipped_statements_that_touch_no_table_leave_no_note() {
+    let (_, notes) = folded(&["CREATE FUNCTION f() nonsense", "GRANT nonsense"]);
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[test]
@@ -121,161 +108,149 @@ fn set_type_and_not_null_edit_in_place() {
 #[test]
 fn drop_table_removes() {
     let (tables, notes) = folded(&[
+        "CREATE TABLE other (a int)",
         "CREATE TABLE t (a int)",
         "DROP TABLE t",
         "DROP TABLE IF EXISTS never_seen",
     ]);
-    assert!(tables.is_empty());
+    assert_eq!(names(&tables), ["other"]);
     assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[test]
-fn ctas_is_ghosted() {
+fn ctas_is_noted_once() {
     let (tables, notes) = folded(&[
+        "CREATE TABLE other (a int)",
         "CREATE TABLE snap AS SELECT 1 AS one",
         "ALTER TABLE snap ADD COLUMN extra int",
     ]);
-    assert!(tables.is_empty());
-    assert_eq!(notes[0].kind, NoteKind::CtasSkipped);
-    assert_eq!(notes[1].kind, NoteKind::AlterSkippedTable);
+    assert_eq!(names(&tables), ["other"]);
+    assert_eq!(kinds(&notes), [NoteKind::CtasSkipped]);
+}
+
+#[test]
+fn create_takes_over_from_an_earlier_alter() {
+    let (tables, notes) = folded(&["ALTER TABLE t ADD COLUMN a int", "CREATE TABLE t (b bigint)"]);
+    let keys: Vec<&str> = tables[0].columns.iter().map(|c| c.key.as_str()).collect();
+    assert_eq!(keys, ["b"]);
+    assert!(!tables[0].incomplete);
+    assert_eq!(kinds(&notes), [NoteKind::AlterUnknownTable]);
 }
 
 #[test]
 fn redefine_replaces_with_note() {
     let (tables, notes) = folded(&[
+        "CREATE TABLE other (a int)",
         "CREATE TABLE t (a int)",
         "CREATE TABLE t (b bigint NOT NULL)",
         "CREATE TABLE IF NOT EXISTS t (c text)",
     ]);
-    assert_eq!(tables.len(), 1);
-    assert_eq!(tables[0].columns[0].key, "b");
+    assert_eq!(names(&tables), ["other", "t"]);
+    assert_eq!(tables[1].columns[0].key, "b");
     assert_eq!(notes.iter().filter(|n| n.kind == NoteKind::Redefined).count(), 1);
 }
 
 #[test]
-fn domain_and_range_session_types() {
+fn types_of_the_migrations_resolve() {
     let (tables, notes) = folded(&[
-        "CREATE DOMAIN code AS varchar(20)",
-        "CREATE TYPE bigrange AS RANGE (SUBTYPE = int8)",
-        "CREATE TABLE t (c code, r bigrange)",
+        "CREATE TYPE mood AS ENUM ('ok')",
+        "CREATE TYPE pair AS (x int)",
+        "CREATE TYPE span AS RANGE (SUBTYPE = int4)",
+        "CREATE DOMAIN code AS char(3)",
+        "CREATE TABLE t (m mood, p pair, s span, c code)",
     ]);
     assert!(notes.is_empty(), "{notes:?}");
-    assert_eq!(
-        tables[0].columns[0].kind,
-        ColumnKind::Varlena {
-            align: Align::Int,
-            proven_short: true
-        }
-    );
-    assert_eq!(
-        tables[0].columns[1].kind,
-        ColumnKind::Varlena {
-            align: Align::Double,
-            proven_short: false
-        }
-    );
-}
-
-#[test]
-fn partition_child_inherits_parent_columns() {
-    let (tables, notes) = folded(&[
-        "CREATE TABLE p (flag boolean NOT NULL, id bigint NOT NULL) PARTITION BY RANGE (id)",
-        "CREATE TABLE c PARTITION OF p FOR VALUES FROM (1) TO (2)",
-    ]);
-    assert!(notes.is_empty(), "{notes:?}");
-    assert_eq!(tables[1].key, "c");
-    assert!(!tables[1].incomplete);
-    let keys: Vec<&str> = tables[1].columns.iter().map(|c| c.key.as_str()).collect();
-    assert_eq!(keys, vec!["flag", "id"]);
-}
-
-#[test]
-fn partition_child_with_unknown_parent_is_incomplete() {
-    let (tables, notes) = folded(&["CREATE TABLE c PARTITION OF elsewhere FOR VALUES FROM (1) TO (2)"]);
-    assert!(tables[0].incomplete);
-    assert!(tables[0].columns.is_empty());
-    assert_eq!(
-        notes.iter().filter(|n| n.kind == NoteKind::IncompleteColumns).count(),
-        1
-    );
-}
-
-#[test]
-fn serial_column_is_not_null() {
-    let (tables, _) = folded(&["CREATE TABLE t (id bigserial, x int)"]);
-    assert!(tables[0].columns[0].not_null);
-    assert_eq!(
-        tables[0].columns[0].kind,
+    let text = |align, usual_len| ColumnKind::Varlena { align, usual_len };
+    let expected = [
         ColumnKind::Fixed {
-            len: 8,
-            align: Align::Double
-        }
+            len: 4,
+            align: Align::Int,
+        },
+        text(Align::Double, None),
+        text(Align::Int, None),
+        text(Align::Int, Some(4)),
+    ];
+    let columns: Vec<ColumnKind> = tables[0].columns.iter().map(|column| column.kind).collect();
+    assert_eq!(columns, expected);
+}
+
+#[test]
+fn a_copy_of_a_partly_known_table_is_partly_known() {
+    for copy in ["CREATE TABLE c PARTITION OF p DEFAULT", "CREATE TABLE c (LIKE p)"] {
+        let (tables, _) = folded(&["CREATE TABLE p (a int)", "ALTER TABLE p nonsense grammar here", copy]);
+        assert_eq!(names(&tables), ["p", "c"]);
+        assert!(tables[1].incomplete, "{copy}");
+    }
+}
+
+#[test]
+fn a_change_to_a_missing_column_is_noted() {
+    for change in ["DROP x", "RENAME x TO y", "ALTER x TYPE bigint", "ALTER x SET NOT NULL"] {
+        let (_, notes) = folded(&["CREATE TABLE t (a int)", &format!("ALTER TABLE t {change}")]);
+        assert_eq!(kinds(&notes), [NoteKind::UnknownColumn], "{change}");
+    }
+}
+
+#[test]
+fn a_column_that_exists_already_is_noted() {
+    for (add, expected) in [
+        ("ADD a bigint", &[NoteKind::DuplicateColumn][..]),
+        ("ADD IF NOT EXISTS a bigint", &[]),
+    ] {
+        let (tables, notes) = folded(&["CREATE TABLE t (a int)", &format!("ALTER TABLE t {add}")]);
+        assert_eq!(
+            (tables[0].columns.len(), kinds(&notes).as_slice()),
+            (1, expected),
+            "{add}"
+        );
+    }
+}
+
+#[test]
+fn a_dropped_type_is_unknown() {
+    let (_, notes) = folded(&[
+        "CREATE TYPE mood AS ENUM ('ok')",
+        "DROP TYPE mood",
+        "CREATE TABLE t (m mood)",
+    ]);
+    assert_eq!(kinds(&notes), [NoteKind::UnknownType]);
+}
+
+#[test]
+fn older_migrations_leave_no_notes() {
+    let mut folder = Folder::new(BTreeMap::new());
+    for (new, sql) in [
+        (false, "CREATE TABLE t (a wat_type, b bigint)"),
+        (true, "ALTER TABLE t ADD COLUMN c wat_type"),
+    ] {
+        folder.start_migration(new);
+        folder.apply(extract_pgq::extract(sql).unwrap(), &origin(1), false);
+        folder.end_migration();
+    }
+    let folded = folder.finish();
+    assert_eq!((folded.additions.len(), folded.tables[0].columns.len()), (1, 3));
+    assert_eq!(
+        kinds(&folded.notes),
+        [NoteKind::UnknownType],
+        "the first use that counts is the new one"
     );
 }
 
 #[test]
-fn origin_display_keeps_the_line_zero_convention() {
-    let at_line = Origin {
-        source: "V1__init.sql".into(),
-        line: 3,
-    };
-    assert_eq!(at_line.to_string(), "V1__init.sql:3");
-    let path_level = Origin {
-        source: "migrations".into(),
-        line: 0,
-    };
-    assert_eq!(path_level.to_string(), "migrations");
-}
-
-#[test]
-fn degradation_membership_is_the_shipped_set() {
-    // Pins today's --fail-on-degraded membership so a flipped classification surfaces as a
-    // deliberate test change; a newly added NoteKind is caught by the wildcard-free match itself.
-    for kind in [NoteKind::SkippedStatement, NoteKind::EmptyScan] {
-        assert!(kind.is_degradation(), "{kind}");
-    }
-    for kind in [
-        NoteKind::AlterUnknownTable,
-        NoteKind::AlterSkippedTable,
-        NoteKind::CtasSkipped,
-        NoteKind::IncompleteColumns,
-        NoteKind::DroppedColumn,
-        NoteKind::UnknownType,
-        NoteKind::Redefined,
-        NoteKind::DuplicateColumn,
-        NoteKind::UnknownColumn,
-        NoteKind::DoBlockDdl,
-        NoteKind::UnusedIgnoreMarker,
-        NoteKind::TempTableSkipped,
+fn note_kinds_keep_their_names_in_json() {
+    for (kind, name) in [
+        (NoteKind::SkippedStatement, "skipped_statement"),
+        (NoteKind::AlterUnknownTable, "alter_unknown_table"),
+        (NoteKind::CtasSkipped, "ctas_skipped"),
+        (NoteKind::IncompleteColumns, "incomplete_columns"),
+        (NoteKind::DroppedColumn, "dropped_column"),
+        (NoteKind::UnknownType, "unknown_type"),
+        (NoteKind::Redefined, "redefined"),
+        (NoteKind::DuplicateColumn, "duplicate_column"),
+        (NoteKind::UnknownColumn, "unknown_column"),
+        (NoteKind::DoBlockDdl, "do_block_ddl"),
+        (NoteKind::TempTableSkipped, "temp_table_skipped"),
     ] {
-        assert!(!kind.is_degradation(), "{kind}");
-    }
-}
-
-// Display promises the serde tag vocabulary; a divergence would let logs and JSON name the
-// same kind differently.
-#[cfg(feature = "serde")]
-#[test]
-fn note_kind_display_matches_serde() {
-    // Every variant — extend when the enum grows.
-    let all = [
-        NoteKind::SkippedStatement,
-        NoteKind::AlterUnknownTable,
-        NoteKind::AlterSkippedTable,
-        NoteKind::CtasSkipped,
-        NoteKind::IncompleteColumns,
-        NoteKind::DroppedColumn,
-        NoteKind::UnknownType,
-        NoteKind::Redefined,
-        NoteKind::DuplicateColumn,
-        NoteKind::UnknownColumn,
-        NoteKind::DoBlockDdl,
-        NoteKind::UnusedIgnoreMarker,
-        NoteKind::TempTableSkipped,
-        NoteKind::EmptyScan,
-    ];
-    for kind in all {
-        let json = serde_json::to_value(kind).unwrap();
-        assert_eq!(json.as_str().unwrap(), kind.to_string(), "{kind:?}");
+        assert_eq!(serde_json::to_value(kind).unwrap(), name);
     }
 }
