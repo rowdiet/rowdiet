@@ -24,7 +24,6 @@ impl RawName {
 /// One column definition as parsed from `CREATE TABLE` / `ADD COLUMN`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawColumn {
-    /// Column name as written.
     pub display: String,
     /// Case-folded column identity within its table.
     pub key: String,
@@ -41,7 +40,6 @@ pub struct RawColumn {
 pub enum DdlOp {
     /// `CREATE TABLE`, all forms — plain, `AS SELECT`, `PARTITION OF`, temporary.
     CreateTable {
-        /// The table being created.
         name: RawName,
         /// Column definitions in declared (= physical) order.
         columns: Vec<RawColumn>,
@@ -65,9 +63,7 @@ pub enum DdlOp {
     },
     /// `ALTER TABLE .. ADD COLUMN` — appends to the physical order, as Postgres does.
     AddColumn {
-        /// Target table.
         table: RawName,
-        /// The appended column.
         column: RawColumn,
         /// `IF NOT EXISTS`: an existing column stays as it is, without a note.
         if_not_exists: bool,
@@ -75,9 +71,7 @@ pub enum DdlOp {
     /// `ALTER TABLE .. DROP COLUMN` — the fold removes the columns but keeps counting the
     /// dropped attribute slots (null-bitmap cost).
     DropColumns {
-        /// Target table.
         table: RawName,
-        /// Keys of the columns to drop.
         columns: Vec<String>,
         /// `IF EXISTS`: a missing column gets no note.
         if_exists: bool,
@@ -85,83 +79,49 @@ pub enum DdlOp {
     /// `ALTER TABLE .. RENAME COLUMN` — layout-inert; tracked so reports name columns as the
     /// DDL now does.
     RenameColumn {
-        /// Target table.
         table: RawName,
-        /// Current column key.
         old: String,
         /// New name (becomes both key and display).
         new: String,
     },
     /// `ALTER TABLE .. RENAME TO` — moves the model entry; a rename onto an existing table is
     /// noted as a redefinition.
-    RenameTable {
-        /// Target table.
-        table: RawName,
-        /// The new table name.
-        new: RawName,
-    },
+    RenameTable { table: RawName, new: RawName },
     /// `ALTER TABLE .. ALTER COLUMN .. TYPE` — re-resolves the column's storage class in place
     /// (position unchanged, as in Postgres).
     SetColumnType {
-        /// Target table.
         table: RawName,
-        /// Key of the altered column.
         column: String,
-        /// The new type.
         type_ref: TypeRef,
     },
     /// `SET NOT NULL` / `DROP NOT NULL`; also the per-column effect of `ADD PRIMARY KEY`.
     SetNotNull {
-        /// Target table.
         table: RawName,
-        /// Key of the altered column.
         column: String,
-        /// The new nullability: true for SET, false for DROP.
         value: bool,
     },
     /// `DROP TABLE` — removes tables from the model.
     DropTables {
-        /// Tables to drop.
         names: Vec<RawName>,
         /// `IF EXISTS`: a missing table gets no note.
         if_exists: bool,
     },
     /// `CREATE TYPE .. AS ENUM` — a fixed 4-byte, int-aligned type.
-    CreateEnum {
-        /// The type (keyed unqualified).
-        name: RawName,
-    },
+    CreateEnum { name: RawName },
     /// `CREATE TYPE .. AS (..)` — columns of a composite type are varlena, double-aligned.
-    CreateComposite {
-        /// The type (keyed unqualified).
-        name: RawName,
-    },
+    CreateComposite { name: RawName },
     /// `CREATE TYPE .. AS RANGE` — varlena; alignment follows the subtype.
     CreateRange {
-        /// The type (keyed unqualified).
         name: RawName,
         /// The `SUBTYPE =` option; without it the range counts as an unknown type.
         subtype: Option<TypeRef>,
     },
     /// `CREATE DOMAIN .. AS base` — storage inherited from the base type verbatim.
-    CreateDomain {
-        /// The domain (keyed unqualified).
-        name: RawName,
-        /// The domain's base type.
-        base: TypeRef,
-    },
+    CreateDomain { name: RawName, base: TypeRef },
     /// `DROP TYPE` / `DROP DOMAIN` — forgets session type definitions.
-    DropTypes {
-        /// Types to drop (keyed unqualified).
-        names: Vec<RawName>,
-    },
+    DropTypes { names: Vec<RawName> },
     /// `ALTER TYPE .. RENAME TO` — moves a session type definition.
-    RenameType {
-        /// Current type name.
-        name: RawName,
-        /// New type name.
-        new: RawName,
-    },
+    RenameType { name: RawName, new: RawName },
     /// Parsed fine, without a consequence for the layout (indexes, views, functions, …).
     Irrelevant,
 }

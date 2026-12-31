@@ -23,20 +23,16 @@
 //! ```
 
 mod catalog;
-#[doc(hidden)]
-pub mod extract;
-#[doc(hidden)]
-pub mod extract_pgq;
+mod extract;
+mod extract_pgq;
 mod fold;
 #[cfg(feature = "fs")]
 pub mod fs;
-#[doc(hidden)]
-pub mod layout;
+mod layout;
 pub mod render;
 mod report;
 mod series;
-#[doc(hidden)]
-pub mod split;
+mod split;
 mod version;
 
 pub use catalog::{AssumedKind, parse_assume_spec};
