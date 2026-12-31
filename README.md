@@ -195,8 +195,9 @@ Like the command, `rowdiet-core` needs a C compiler and libclang. For WebAssembl
   gives, such as `int8`. The `name` of a table leaves out the schema `public`. `altered_in`, `any_nullable`,
   `assumed_types`, `fail_over`, `known_type`, `layout_signature`, `offset` and `proven_short` are gone, and so
   are the notes `alter_skipped_table`, `empty_scan` and `unused_ignore_marker`.
-- **WebAssembly module.** The output has the finished report in `text` and `github`, and `parser` is gone. An
-  unknown key in the input is an error.
+- **WebAssembly module.** The output is no JSON object but four texts with a NUL byte between them: the result
+  in one word, the finished report, the workflow commands, and the JSON of the command. An unknown key in the
+  input is an error.
 - **Library.** `analysis.findings` replaces `worst_avoidable()` and `gated_tables()`. `analyze_sources`
   returns a `Result`, and `analyze_dir` fails on a folder without SQL files. The feature `pg-exact` and
   `ParserBackend` are gone, because the grammar of PostgreSQL is the only parser. `Config::assume` takes what

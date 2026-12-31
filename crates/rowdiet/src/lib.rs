@@ -103,21 +103,13 @@ fn run(cli: &Cli) -> Result<Analysis, String> {
     if format == Format::Github {
         name_from_checkout_root(&mut analysis);
     }
+    let start_hint = render::start_hint(&analysis, "--after {}");
     match format {
-        Format::Text => print(&(render::text(&analysis) + &start_hint(&analysis)))?,
-        Format::Github => print(&(render::github(&analysis) + &start_hint(&analysis)))?,
+        Format::Text => print(&(render::text(&analysis) + &start_hint))?,
+        Format::Github => print(&(render::github(&analysis) + &start_hint))?,
         Format::Json => print(&json(&analysis))?,
     }
     Ok(analysis)
-}
-
-fn start_hint(analysis: &Analysis) -> String {
-    match &analysis.clean_after {
-        Some(version) => {
-            format!("If these migrations have run in production already, leave them out: --after {version}\n")
-        }
-        None => String::new(),
-    }
 }
 
 fn print(report: &str) -> Result<(), String> {

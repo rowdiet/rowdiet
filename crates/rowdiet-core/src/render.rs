@@ -33,9 +33,20 @@ pub fn text(analysis: &Analysis) -> String {
     out
 }
 
-/// The same report as workflow commands. GitHub shows the message of each one next to the
-/// migration, where a reader sees nothing else of the report.
+/// The same report as workflow [`commands`], with a line for the log below them.
 pub fn github(analysis: &Analysis) -> String {
+    let mut out = commands(analysis);
+    match analysis.findings.len() {
+        0 => out.push_str(&passed(analysis)),
+        1 => {}
+        findings => out.push_str(&format!("{findings} findings\n")),
+    }
+    out
+}
+
+/// A workflow command for each finding and warning, one per line. GitHub shows its message next to the
+/// migration, where a reader sees nothing else of the report.
+pub fn commands(analysis: &Analysis) -> String {
     let mut out = String::new();
     for finding in &analysis.findings {
         let message = format!("{}\n{ADVICE}", message(finding));
@@ -45,12 +56,19 @@ pub fn github(analysis: &Analysis) -> String {
         let message = format!("{}: {}", place(&note.origin), escape_text(&note.detail));
         let _ = writeln!(out, "{}", command("warning", &note.origin, &message));
     }
-    match analysis.findings.len() {
-        0 => out.push_str(&passed(analysis)),
-        1 => {}
-        findings => out.push_str(&format!("{findings} findings\n")),
-    }
     out
+}
+
+/// How to leave out the migrations that have run already. `setting` spells
+/// [`Config::after`](crate::Config::after) as the user sets it, with `{}` for the version.
+pub fn start_hint(analysis: &Analysis, setting: &str) -> String {
+    match &analysis.clean_after {
+        Some(version) => format!(
+            "If these migrations have run in production already, leave them out: {}\n",
+            setting.replace("{}", &version.to_string())
+        ),
+        None => String::new(),
+    }
 }
 
 fn command(level: &str, origin: &Origin, message: &str) -> String {

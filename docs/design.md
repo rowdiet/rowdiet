@@ -20,8 +20,8 @@ series  →  split  →  extract  →  fold  →  layout  →  report  →  rend
 - `layout.rs` places columns in a row and finds a better order.
 - `report.rs` puts the better orders into words.
 - `render.rs` prints the result, as text or as GitHub workflow commands. The CLI and the wasm module, and
-  whatever wraps them, show the same words because the core writes them. They only add the line about the
-  start, because each of them has its own setting for it.
+  whatever wraps them, show the same words because the core writes them. They only say how their setting for
+  the start is spelled.
 
 ## What is checked
 
