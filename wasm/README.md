@@ -1,8 +1,8 @@
 # wasip1 build recipe: libpg_query in a Rust-linked wasm module
 
 Proven end-to-end: the module built with this recipe runs under wasmtime 47 and Node's WASI,
-including PostgreSQL's sigsetjmp error path. Each flag below was added to fix a concrete build
-failure.
+including PostgreSQL's sigsetjmp error path. Each flag in `build-wasip1.sh` was added to fix a
+concrete build failure.
 
 ## Pins
 
@@ -24,36 +24,20 @@ libpg_query only needs declarations (or, for `setjmp.h`, a name mapping):
 
 ## The build
 
-`./wasm/build-wasip1.sh` runs everything below against the pinned SDK (override with `WASI_SDK`)
-using the size-tuned `wasm` cargo profile; smoke-run the result with
+`./wasm/build-wasip1.sh` builds with the pinned SDK (override with `WASI_SDK`) and the size-tuned
+`wasm` cargo profile; smoke-run the result with
 `echo '{"sources":[...]}' | wasmtime run target/wasm32-wasip1/wasm/rowdiet-smoke.wasm`.
 The reactor cdylib (`rowdiet_wasm.wasm`) must be instantiated through the WASI shim's
 `initialize()` path — never `start()` — with `_initialize` called before any `rowdiet_*` export.
 
-```sh
-WASI_SDK=/path/to/wasi-sdk-33.0
-CC_wasm32_wasip1="$WASI_SDK/bin/clang" \
-AR_wasm32_wasip1="$WASI_SDK/bin/llvm-ar" \
-CFLAGS_wasm32_wasip1="--sysroot=$WASI_SDK/share/wasi-sysroot -isystem $(pwd)/wasm/stub-include \
-  -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_MMAN \
-  -D_WASI_EMULATED_GETPID -DEHOSTDOWN=200 \
-  -mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false" \
-BINDGEN_EXTRA_CLANG_ARGS_wasm32_wasip1="--sysroot=$WASI_SDK/share/wasi-sysroot \
-  -isystem $(pwd)/wasm/stub-include -fvisibility=default" \
-RUSTFLAGS="-C link-arg=-L$WASI_SDK/share/wasi-sysroot/lib/wasm32-wasip1 -C link-arg=-lsetjmp \
-  -C link-arg=-lwasi-emulated-signal -C link-arg=-lwasi-emulated-process-clocks \
-  -C link-arg=-lwasi-emulated-mman -C link-arg=-lwasi-emulated-getpid" \
-  cargo build --release --target wasm32-wasip1 -p rowdiet-wasm
-```
-
 Gotchas:
 
-- `pg_query`'s build.rs does **not** rerun on env-var changes — after editing flags, delete
-  `target/wasm32-wasip1/release/{build,.fingerprint}/pg_query-*`.
+- `pg_query`'s build.rs does **not** rerun when only `BINDGEN_EXTRA_CLANG_ARGS` changes; run
+  `cargo clean -p pg_query --profile wasm --target wasm32-wasip1` after that.
 - `-fvisibility=default` is required for bindgen to see the symbols.
 - EH encoding is **exnref** (`-wasm-use-legacy-eh=false`): all major browsers since 2025 and
   current wasmtime/V8. For an older browser floor, rebuild with legacy EH.
-- Measured size ballpark: ~2.2 MB raw / ~390 KB gzip.
+- Measured size: 1.8 MB, 455 KB with gzip.
 
 ## Browser loader contract
 
