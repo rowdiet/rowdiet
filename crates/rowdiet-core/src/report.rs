@@ -1,10 +1,12 @@
 //! The public result model, and the fold→layout assembly that fills it.
 
+use crate::fix::{Edit, edit};
 use crate::fold::{Addition, Folded, FoldedColumn, FoldedTable, Note, Origin};
 use crate::layout::{self, ColumnKind, Move, Offsets, Place, Reorder, SAMPLE_ROWS, Tier};
 use crate::positional::{Line, NAMED, Places, Uses};
 use crate::series::Migration;
 use crate::version::Version;
+use std::collections::BTreeSet;
 
 /// The complete result of one analysis run. Prints as the text report.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -43,11 +45,12 @@ impl Analysis {
             .additions
             .iter()
             .partition(|addition| addition.place == Place::NewTable);
+        let mut edited = BTreeSet::new();
         Self {
             findings: folded
                 .additions
                 .iter()
-                .filter_map(|addition| Finding::of(addition, uses, series))
+                .filter_map(|addition| Finding::of(addition, uses, series, &mut edited))
                 .collect(),
             checked: Checked {
                 migrations: checked,
@@ -88,12 +91,22 @@ pub struct Finding {
     pub bytes_per_row: f64,
     /// The edit in words, such as `move c above b`.
     pub fix: String,
+    /// The same edit in the source. None when it has to be made by hand: something uses the columns by position, a
+    /// comment, a comma or a second column of the same name is in the way, several statements add them, or they stand
+    /// in a `DO` block, in a `CREATE SCHEMA` or in a source with the character U+FFFD, which stands for bytes that are
+    /// not UTF-8. None also while another finding has an edit in the same statement: make that one, then check again.
+    pub edit: Option<Edit>,
     /// The columns in the order after the edit.
     pub order: Vec<String>,
 }
 
 impl Finding {
-    pub(crate) fn of(addition: &Addition, uses: &Uses, series: &[Migration]) -> Option<Self> {
+    pub(crate) fn of(
+        addition: &Addition,
+        uses: &Uses,
+        series: &[Migration],
+        edited: &mut BTreeSet<(usize, usize)>,
+    ) -> Option<Self> {
         let better = addition.better.as_ref()?;
         let uses = uses.of(&addition.table);
         Some(Self {
@@ -102,6 +115,10 @@ impl Finding {
             added: addition.place != Place::NewTable,
             bytes_per_row: per_row(better.saved),
             fix: fix(addition, better) + &places_to_check(&uses, series, &addition.origin.source),
+            edit: match uses.is_empty() {
+                true => edit(addition, better, series, edited),
+                false => None,
+            },
             order: better
                 .order
                 .iter()
@@ -130,9 +147,9 @@ fn fix(addition: &Addition, better: &Reorder) -> String {
         if let Some(above) = &step.above {
             return format!("move {columns} above {}", name(above));
         }
-        let last = &better.order[better.order.len() - step.columns.len() - 1];
-        match elsewhere(&addition.columns[*last]) {
-            Some(_) => format!("move {columns} below {}", name(last)),
+        let last = better.beside(step);
+        match elsewhere(&addition.columns[last]) {
+            Some(_) => format!("move {columns} below {}", name(&last)),
             None => format!("move {columns} to the end"),
         }
     };

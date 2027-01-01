@@ -11,6 +11,8 @@ pub struct RawStatement {
     /// The statement text, whitespace-trimmed, terminating semicolon excluded. Comments before
     /// the first content byte are dropped; interior comments stay.
     pub text: String,
+    /// Where `text` begins in the source, bytes.
+    pub start: usize,
     /// 1-based line where the statement's content begins.
     pub line: u32,
     /// A `rowdiet:ignore` comment stands in the statement, above it, or on the line where it ends.
@@ -177,8 +179,8 @@ impl<'a> Cursor<'a> {
 /// is still returned.
 pub fn split(sql: &str) -> Vec<RawStatement> {
     let byte_order_mark = '\u{feff}';
-    let sql = sql.strip_prefix(byte_order_mark).unwrap_or(sql);
     let mut c = Cursor::new(sql);
+    c.i = sql.len() - sql.strip_prefix(byte_order_mark).unwrap_or(sql).len();
     let mut out = Splitter::new(sql);
     let last_rows = sql.rfind("\n\\.");
     while !c.done() {
@@ -317,8 +319,10 @@ impl<'a> Splitter<'a> {
         if self.undoes {
             return;
         }
+        let text = self.sql[start..end].trim_start();
         self.statements.push(RawStatement {
-            text: self.sql[start..end].trim().to_string(),
+            text: text.trim_end().to_string(),
+            start: end - text.len(),
             line: first_line,
             ignored,
         });
@@ -412,6 +416,31 @@ pub(crate) fn find_words<'a>(text: &'a str, words: &'a [&str]) -> impl Iterator<
         }
         None
     })
+}
+
+/// Stands for each byte of a comment in a [`mask`]. Postgres takes no source with a NUL character.
+pub(crate) const COMMENT: char = '\0';
+
+/// `text` up to the first statement behind byte `end`, byte for byte, with [`COMMENT`]s for the comments and other
+/// characters for what is in quotes. So each comma, parenthesis and line end that is left stands between two parts of
+/// the statement.
+pub(crate) fn mask(text: &str, end: usize) -> String {
+    let mut c = Cursor::new(text);
+    let mut mask = String::new();
+    while !c.done() {
+        let (start, first) = (c.i, char::from(c.at()));
+        let shown = if c.skip_comment_or_quoted() {
+            if matches!(first, '-' | '/') { COMMENT } else { '"' }
+        } else {
+            c.bump();
+            if first.is_ascii() { first } else { '"' }
+        };
+        if start >= end && shown != COMMENT && shown != ';' && !shown.is_ascii_whitespace() {
+            break;
+        }
+        mask.extend(std::iter::repeat_n(shown, c.i - start));
+    }
+    mask
 }
 
 /// The statements in the first dollar-quoted body of `text` (`$tag$ … $tag$`), with lines that count

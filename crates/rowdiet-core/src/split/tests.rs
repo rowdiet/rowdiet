@@ -304,7 +304,7 @@ mod other_lines {
 }
 
 /// Property: for generated scripts assembled from known statements wrapped in random quoting
-/// and comment decorations, split() recovers exactly the statement texts and 1-based lines.
+/// and comment decorations, split() recovers exactly the statement texts, their first bytes and 1-based lines.
 /// Complements the deterministic gauntlet with breadth — scanner arithmetic that survives
 /// point tests corrupts some generated case instead.
 mod round_trip_property {
@@ -354,14 +354,14 @@ mod round_trip_property {
             trailing in proptest::option::of(filler()),
         ) {
             let mut script = String::new();
-            let mut expected: Vec<(String, u32)> = Vec::new();
+            let mut expected: Vec<(String, usize, u32)> = Vec::new();
             let mut line = 1u32;
             for (fillers, text) in &stmts {
                 for f in fillers {
                     script.push_str(f);
                     line += newlines(f);
                 }
-                expected.push((text.clone(), line));
+                expected.push((text.clone(), script.len(), line));
                 script.push_str(text);
                 line += newlines(text);
                 script.push_str(";\n");
@@ -370,10 +370,20 @@ mod round_trip_property {
             if let Some(t) = trailing {
                 script.push_str(&t);
             }
-            let got: Vec<(String, u32)> = split(&script).into_iter().map(|s| (s.text, s.line)).collect();
+            let got: Vec<_> = split(&script).into_iter().map(|s| (s.text, s.start, s.line)).collect();
             prop_assert_eq!(got, expected, "script: {:?}", script);
         }
     }
+}
+
+#[test]
+fn a_statement_begins_at_a_byte_of_the_whole_source() {
+    let sql = "\u{feff} SELECT 1 ; \u{a0}SELECT 'é'\r\n-- SELECT 3;\n;/* é */SELECT 3";
+    let starts: Vec<_> = split(sql).into_iter().map(|statement| Some(statement.start)).collect();
+    assert_eq!(
+        starts,
+        ["SELECT 1", "SELECT 'é'", "SELECT 3"].map(|text| sql.rfind(text))
+    );
 }
 
 #[test]
@@ -382,6 +392,20 @@ fn a_carriage_return_ends_a_line_comment() {
     let texts: Vec<_> = statements.iter().map(|statement| &statement.text[..8]).collect();
     assert_eq!(texts, ["SELECT 1", "SELECT 2", "SELECT 3"]);
     assert_eq!(statements[2].line, 2);
+}
+
+#[test]
+fn a_mask_leaves_only_the_marks_between_the_parts() {
+    let shown = |text: &str, end: usize| mask(text, end).replace(COMMENT, "#");
+    let sql = "t (é ',\n(', -- (é\n\"b,\" /* ,\n/* ( */ ) */, $q$)$q$ - 1 / 2);";
+    let masked = "t (\"\" \"\"\"\"\", ######\n\"\"\"\" #################, \"\"\"\"\"\"\" - 1 / 2);";
+    assert_eq!(shown(sql, sql.len()), masked);
+    assert_eq!(masked.len(), sql.len());
+    let lines = "a\nb; -- c\nd";
+    assert_eq!(shown(lines, 3), "a\nb; ####\n");
+    assert_eq!(shown("a;\n\n/* b */\t;\n-- c\n d; e", 1), "a;\n\n#######\t;\n####\n ");
+    assert_eq!(shown(lines, lines.len()), "a\nb; ####\nd");
+    assert_eq!(shown("a 'b' c", 1), "a ");
 }
 
 #[test]

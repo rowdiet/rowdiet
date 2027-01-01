@@ -7,6 +7,7 @@ use crate::catalog::{Catalog, UNKNOWN};
 use crate::extract::{CreateTable, DdlOp, RawColumn, RawName, Sniff, TypeRef, spelled};
 use crate::layout::{self, Align, ColumnKind, Offsets, Place, Reorder, walk};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 /// Where a statement came from.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -119,6 +120,10 @@ pub struct FoldedColumn {
     /// The statement of the current migration that added the column. None for older columns, for
     /// those copied from another table, and when the statement carries `rowdiet:ignore`.
     pub(crate) added_by: Option<Origin>,
+    /// The statement that defines it, as in [`Folder::statement`].
+    pub statement: Option<(usize, Range<usize>)>,
+    /// Where its name begins in that statement, bytes.
+    pub at: usize,
     /// The number of its slot. A dropped column keeps its own.
     slot: usize,
 }
@@ -303,6 +308,9 @@ pub struct Folded {
 /// [`Self::end_migration`], then [`Self::finish`].
 #[derive(Debug)]
 pub struct Folder {
+    /// The number of the current migration, and the bytes of the current statement in its source. None when no edit can
+    /// be made there.
+    pub statement: Option<(usize, Range<usize>)>,
     catalog: Catalog,
     tables: BTreeMap<String, FoldedTable>,
     next_id: usize,
@@ -324,6 +332,7 @@ impl Folder {
     /// A folder with an empty model; `assume` seeds the type catalog's user layer.
     pub fn new(assume: BTreeMap<String, ColumnKind>) -> Self {
         Self {
+            statement: None,
             catalog: Catalog::new(assume),
             tables: BTreeMap::new(),
             next_id: 0,
@@ -752,6 +761,8 @@ impl Folder {
             not_null: raw.not_null,
             begins_list: raw.generated,
             added_by: None,
+            statement: self.statement.clone(),
+            at: raw.at,
             slot: 0,
         }
     }

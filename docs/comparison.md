@@ -5,7 +5,7 @@ These tools also look at the column order of Postgres tables. We checked them at
 
 | tool | what it does | works on | what it needs |
 |---|---|---|---|
-| **rowdiet** | names the columns to move and the bytes that this saves | new tables, and columns added to existing ones | the migration files |
+| **rowdiet** | names the columns to move and the bytes that this saves, and moves them with `--fix` | new tables, and columns added to existing ones | the migration files |
 | [Atlas][atlas], check `PG110` | reports a table with "non-optimal data alignment" | new tables | [Atlas Pro and a dev database][atlas-lint] |
 | [MigrationPilot][pilot], rule `MP061` | reports a fixed-width column behind one of variable length | new tables | the migration files |
 | [ptah][ptah], rule `design/column-alignment` | reports a narrow column in front of a wide one | new tables | the migration files |

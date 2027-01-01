@@ -23,6 +23,8 @@ impl RawName {
 /// One column definition as parsed from `CREATE TABLE` / `ADD COLUMN`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawColumn {
+    /// Where the name begins in the statement, bytes.
+    pub at: usize,
     pub display: String,
     /// Case-folded column identity within its table.
     pub key: String,
@@ -132,6 +134,15 @@ pub struct CreateTable {
 }
 
 impl DdlOp {
+    /// The columns that the op adds.
+    pub(crate) fn columns(&self) -> &[RawColumn] {
+        match self {
+            Self::CreateTable(table) => &table.columns,
+            Self::AddColumn { column, .. } => std::slice::from_ref(column),
+            _ => &[],
+        }
+    }
+
     /// The existing table that the op works on.
     pub(crate) fn altered_table(&self) -> Option<&RawName> {
         match self {
