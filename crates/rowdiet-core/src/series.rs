@@ -38,6 +38,12 @@ impl<'a> Series<'a> {
         self.clash.is_none()
     }
 
+    /// The newest version that is older than this one.
+    pub fn version_before(&self, version: &Version) -> Option<Version> {
+        let versions = self.migrations.iter().filter_map(|m| m.version.as_ref());
+        versions.filter(|other| *other < version).max().cloned()
+    }
+
     /// An error when a check of the migrations after this version would pass forever.
     pub fn can_start_after(&self, after: &Version) -> Result<(), Error> {
         let versions = self.migrations.iter().filter_map(|m| m.version.as_ref());

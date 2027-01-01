@@ -4,13 +4,15 @@
 
 use clap::{Parser, ValueEnum};
 use rowdiet_core::{
-    Analysis, Config, Finding, SqlSource, Version, analyze_sources, fs as core_fs, parse_assume_spec, render,
+    Analysis, Config, Error, Fixed, SqlSource, Version, analyze_sources, fix_sources, fs as core_fs, parse_assume_spec,
+    render,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::str::FromStr;
 
 #[derive(Parser)]
 #[command(
@@ -24,9 +26,9 @@ struct Cli {
     /// SQL files, folders with SQL files, or '-' for stdin; read in the order of their versions
     #[arg(required = true)]
     paths: Vec<String>,
-    /// Check only the migrations after this version; the others have run already
-    #[arg(long, value_name = "VERSION")]
-    after: Option<Version>,
+    /// Check only the migrations after this version; the others have run already ('none' if none has run)
+    #[arg(long, value_name = "VERSION", overrides_with = "after")]
+    after: Option<HasRun>,
     /// Make the edits in the files; a folder needs --after for it, because what has run must not change
     #[arg(long)]
     fix: bool,
@@ -36,6 +38,24 @@ struct Cli {
     /// Describe an unknown type: NAME=varlena:ALIGN or NAME=fixed:LEN:ALIGN (align c|s|i|d); repeatable
     #[arg(long = "assume-type", value_name = "SPEC")]
     assume_type: Vec<String>,
+}
+
+/// The migrations that have run in production.
+#[derive(Clone)]
+enum HasRun {
+    Nothing,
+    UpTo(Version),
+}
+
+impl FromStr for HasRun {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self, Error> {
+        match text {
+            "none" => Ok(Self::Nothing),
+            version => version.parse().map(Self::UpTo),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -97,7 +117,10 @@ fn run(cli: &Cli) -> Result<Analysis, String> {
         .format
         .unwrap_or(if in_actions { Format::Github } else { Format::Text });
     let config = Config {
-        after: cli.after.clone(),
+        after: match &cli.after {
+            Some(HasRun::UpTo(version)) => Some(version.clone()),
+            Some(HasRun::Nothing) | None => None,
+        },
         assume: cli
             .assume_type
             .iter()
@@ -108,14 +131,21 @@ fn run(cli: &Cli) -> Result<Analysis, String> {
         guard_fix(cli)?;
     }
     let sources = gather_sources(&cli.paths)?;
-    let mut analysis = analyze(&sources, &config)?;
-    if cli.fix {
-        analysis = fix(analysis, &sources, &config)?;
-    }
+    let (mut analysis, hints) = if cli.fix {
+        let fixed = fix(&sources, &config)?;
+        let by_hand = render::by_hand(&fixed).to_string();
+        (fixed.analysis, by_hand)
+    } else {
+        let analysis = analyze_sources(&sources, &config).map_err(|error| error.to_string())?;
+        let mut hints = render::start_hint(&analysis, "--after {}");
+        if !has_stream(cli) {
+            hints += &render::fix_hint(&analysis, "--fix --after {}");
+        }
+        (analysis, hints)
+    };
     if format == Format::Github {
         name_from_checkout_root(&mut analysis);
     }
-    let hints = render::start_hint(&analysis, "--after {}") + &fix_hint(cli, &analysis);
     match format {
         Format::Text => print(&(render::text(&analysis) + &hints))?,
         Format::Github => print(&(render::github(&analysis) + &hints))?,
@@ -124,22 +154,17 @@ fn run(cli: &Cli) -> Result<Analysis, String> {
     Ok(analysis)
 }
 
-fn analyze(sources: &[SqlSource], config: &Config) -> Result<Analysis, String> {
-    analyze_sources(sources, config).map_err(|error| error.to_string())
-}
-
-/// What `--fix` needs when nobody has chosen the files: only `--after` tells then which migrations have run.
-const AFTER_WHAT_HAS_RUN: &str = "--after N, where N is the newest version that has run in production. If there is \
-                                  none, name all files that have not run, and no others: --fix sees only these.";
-
+/// A folder also holds the migrations that have run, and only `--after` tells which ones these are.
 fn guard_fix(cli: &Cli) -> Result<(), String> {
-    if has_stream(cli) {
-        return Err("--fix changes files, so it cannot take stdin or a pipe".to_string());
-    }
-    match has_folder(cli) && cli.after.is_none() {
-        true => Err(format!("--fix on a folder needs {AFTER_WHAT_HAS_RUN}")),
-        false => Ok(()),
-    }
+    let problem = if has_stream(cli) {
+        "--fix changes files, so it cannot take stdin or a pipe"
+    } else if has_folder(cli) && cli.after.is_none() {
+        "--fix on a folder needs --after N, where N is the newest version that has run in production, or 'none' if none \
+         has. Without versions, name only the files that have not run: --fix sees only these."
+    } else {
+        return Ok(());
+    };
+    Err(problem.to_string())
 }
 
 fn has_folder(cli: &Cli) -> bool {
@@ -151,46 +176,12 @@ fn has_stream(cli: &Cli) -> bool {
     cli.paths.iter().any(|path| path == "-" || is_pipe(Path::new(path)))
 }
 
-/// Makes the edits in the files, and returns what is left.
-fn fix(mut analysis: Analysis, sources: &[SqlSource], config: &Config) -> Result<Analysis, String> {
-    let mut fixed = sources.to_vec();
-    let mut messages = Vec::new();
-    // A statement gets one edit at a time, and an edit can ask for another one when a later migration changes the
-    // table. No table is known to go in circles, and the limit is there in case one does. A table that a hundred later
-    // migrations change can need another run.
-    for _ in 0..100 {
-        let made = make_edits(&mut fixed, &analysis.findings);
-        if made.is_empty() {
-            break;
-        }
-        messages.extend(made);
-        analysis = analyze(&fixed, config)?;
-    }
-    write_changes(sources, &fixed)?;
-    if !messages.is_empty() {
-        let other_code = "Code in other places that uses these columns by position (INSERT without column names, \
-                          SELECT *) needs the new order.";
-        messages.push(other_code.to_string());
-    }
-    for message in messages {
-        // The files are fixed even when nobody reads the messages.
-        let _ = writeln!(std::io::stderr(), "{}", render::escape_text(&message));
-    }
-    Ok(analysis)
-}
-
-/// Makes the edits in the sources, and describes each one.
-fn make_edits(sources: &mut [SqlSource], findings: &[Finding]) -> Vec<String> {
-    let texts = sources.iter_mut().map(|source| (source.name.as_str(), &mut source.sql));
-    let mut texts: BTreeMap<&str, &mut String> = texts.collect();
-    let mut made = Vec::new();
-    for finding in findings {
-        if let (Some(edit), Some(sql)) = (&finding.edit, texts.get_mut(finding.origin.source.as_str())) {
-            sql.replace_range(edit.byte_start..edit.byte_end, &edit.text);
-            made.push(format!("fixed {}: {}", finding.origin, finding.fix));
-        }
-    }
-    made
+fn fix(sources: &[SqlSource], config: &Config) -> Result<Fixed, String> {
+    let fixed = fix_sources(sources, config).map_err(|error| error.to_string())?;
+    write_changes(sources, &fixed.sources)?;
+    // The files are fixed even when nobody reads the messages.
+    let _ = std::io::stderr().write_all(render::edits(&fixed).as_bytes());
+    Ok(fixed)
 }
 
 /// Writes the sources that differ from those that were read. No file changes when one of them cannot.
@@ -214,25 +205,6 @@ fn write_changes(read: &[SqlSource], fixed: &[SqlSource]) -> Result<(), String> 
         written.map_err(|error| format!("{name}: {error}. Check what --fix has changed: {}", names.join(", ")))?;
     }
     Ok(())
-}
-
-/// What `--fix` can do about the findings.
-fn fix_hint(cli: &Cli, analysis: &Analysis) -> String {
-    let has_edits = analysis.findings.iter().any(|finding| finding.edit.is_some());
-    if cli.fix && !analysis.findings.is_empty() {
-        "What is left needs an edit by hand: something uses the columns by position, a comment, a comma or a second \
-         column of the same name is in the way, several statements add them, or they stand in a DO block, in a CREATE \
-         SCHEMA or in a file that is not UTF-8.\n"
-            .to_string()
-    } else if cli.fix || has_stream(cli) || !has_edits {
-        String::new()
-    } else if has_folder(cli) || cli.paths.len() > 1 {
-        // A shell names all files in the place of a `*`.
-        format!("To let rowdiet make the edits: --fix {AFTER_WHAT_HAS_RUN}\n")
-    } else {
-        // A Liquibase file has the old changesets in front of the new ones.
-        "To let rowdiet make the edits, if nothing in this file has run in production: --fix\n".to_string()
-    }
 }
 
 fn print(report: &str) -> Result<(), String> {

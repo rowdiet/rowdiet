@@ -1,5 +1,6 @@
 //! The report as text, and as GitHub workflow commands.
 
+use crate::fix::Fixed;
 use crate::fold::{Note, Origin};
 use crate::report::{Analysis, Finding};
 use std::fmt::Write as _;
@@ -68,6 +69,70 @@ pub fn start_hint(analysis: &Analysis, setting: &str) -> String {
             setting.replace("{}", &version.to_string())
         ),
         None => String::new(),
+    }
+}
+
+/// How to let rowdiet make the edits. `command` is what the user types for it, with `{}` for the newest version that
+/// has run in production, or for `none`.
+pub fn fix_hint(analysis: &Analysis, command: &str) -> String {
+    if analysis.findings.iter().all(|finding| finding.edit.is_none()) {
+        return String::new();
+    }
+    let (condition, after) = match &analysis.edits_after {
+        Some(version) => (
+            format!("no migration after {version} has run in production"),
+            version.to_string(),
+        ),
+        None => (
+            // An edit can lead to one in an older file that has no finding yet.
+            "none of the checked migrations has run in production".to_string(),
+            "none".to_string(),
+        ),
+    };
+    let hint = format!(
+        "If {condition}, let rowdiet make the edits: {}\n",
+        command.replace("{}", &after)
+    );
+    let oldest = analysis.versions().min().flatten();
+    let mut findings = analysis.findings.iter().zip(analysis.versions());
+    let has_newer_edit = findings.any(|(finding, version)| finding.edit.is_some() && version > oldest);
+    // `clean_after` is None when no version tells what has run, for example because two folders use the same one.
+    let has_order = analysis.clean_after.is_some();
+    let way_on = if has_order && has_newer_edit {
+        format!("give the newest version that has run instead of {after}")
+    } else if has_order && oldest.is_some() || analysis.checked.migrations == 1 {
+        // The only file with edits has run then, because files without a version run behind the others.
+        return hint;
+    } else {
+        "make the edits by hand, and only in the files that have not run".to_string()
+    };
+    hint + &format!("If one has, {way_on}.\n")
+}
+
+/// What [`fix_sources`](crate::fix_sources) has changed, with a line for each edit.
+pub fn edits(fixed: &Fixed) -> String {
+    let mut out = String::new();
+    for finding in &fixed.made {
+        let _ = writeln!(out, "fixed {}: {}", place(&finding.origin), escape_text(&finding.fix));
+    }
+    if !fixed.made.is_empty() {
+        out.push_str(
+            "Code in other places that uses these columns by position (INSERT without column names, SELECT *) needs \
+             the new order.\n",
+        );
+    }
+    out
+}
+
+/// What [`fix_sources`](crate::fix_sources) has left to the user, if anything.
+pub fn by_hand(fixed: &Fixed) -> &'static str {
+    match fixed.analysis.findings.is_empty() {
+        true => "",
+        false => {
+            "What is left needs an edit by hand: something uses the columns by position, a comment, a comma or a \
+             second column of the same name is in the way, several statements add them, or they stand in a DO block, \
+             in a CREATE SCHEMA or in a file that is not UTF-8.\n"
+        }
     }
 }
 

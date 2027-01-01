@@ -69,7 +69,7 @@ wasteful/V1__init.sql:1: account wastes about 12 bytes per row
 Postgres pads columns to align them, so their order changes the size of the rows (https://rowdiet.dev). Reordering is free until the migration has run in production.
 To keep an order, add a comment to the statement: -- rowdiet:ignore <reason>
 If these migrations have run in production already, leave them out: --after 1
-To let rowdiet make the edits: --fix --after N, where N is the newest version that has run in production. If there is none, name all files that have not run, and no others: --fix sees only these.
+If none of the checked migrations has run in production, let rowdiet make the edits: --fix --after none
 "
     );
 }
@@ -96,6 +96,13 @@ fn after_leaves_out_what_has_run() {
     assert_eq!(run("1"), (0, added.to_string()));
     let nothing = "ok: no migrations after 2\n";
     assert_eq!(run("V2__add_flags.sql"), (0, nothing.to_string()));
+    // So a user can add what the report names to the command of the check.
+    let twice = bin()
+        .arg(fixtures("wasteful"))
+        .args(["--after", "none", "--after", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&twice), added);
     let past_the_end = "rowdiet: nothing to check after 3, the newest migration is 2\n";
     assert_eq!(run("3"), (2, past_the_end.to_string()));
     let (code, message) = run("main");
@@ -576,9 +583,9 @@ mod fix {
                 report.contains("then check what uses the columns by position: the INSERT at line 7"),
                 "{report}"
             );
-            let hint = "\nWhat is left needs an edit by hand: something uses the columns by position, a comment, a comma \
-                        or a second column of the same name is in the way, several statements add them, or they stand \
-                        in a DO block, in a CREATE SCHEMA or in a file that is not UTF-8.\n";
+            let hint = "<reason>\nWhat is left needs an edit by hand: something uses the columns by position, a comment, \
+                        a comma or a second column of the same name is in the way, several statements add them, or \
+                        they stand in a DO block, in a CREATE SCHEMA or in a file that is not UTF-8.\n";
             assert!(report.ends_with(hint), "{report}");
             assert_eq!(
                 messages.starts_with("fixed V2.sql:1: move c above b\n"),
@@ -599,8 +606,8 @@ mod fix {
     fn takes_only_what_has_not_run() {
         let folder = TempDir::new("fix-guard", &[("V1.sql", WASTEFUL)]);
         let after = "rowdiet: --fix on a folder needs --after N, where N is the newest version that has run in \
-                     production. If there is none, name all files that have not run, and no others: --fix sees only \
-                     these.\n";
+                     production, or 'none' if none has. Without versions, name only the files that have not run: \
+                     --fix sees only these.\n";
         let stdin = "rowdiet: --fix changes files, so it cannot take stdin or a pipe\n";
         for (args, message) in [
             (&["."][..], after),
@@ -617,6 +624,7 @@ mod fix {
         for (args, ok) in [
             (&["V1.sql"][..], OK),
             (&[".", "--after", "0"], "ok: 1 new table in 1 migration after 0\n"),
+            (&[".", "--after", "none"], OK),
         ] {
             std::fs::write(folder.0.join("V1.sql"), WASTEFUL).unwrap();
             let (code, report, _) = run(&folder, args);
@@ -626,9 +634,14 @@ mod fix {
     }
 
     #[test]
-    fn says_what_it_needs() {
+    fn says_how_to_get_the_edits() {
         let check = |args: &[&str], stdin: &str| {
-            let folder = TempDir::new("fix-hint", &[("db/V1.sql", WASTEFUL), ("plain/t.sql", WASTEFUL)]);
+            let files = [
+                ("db/V1.sql", FIXED),
+                ("db/V2.sql", &WASTEFUL.replace(" t ", " u ")),
+                ("plain/t.sql", WASTEFUL),
+            ];
+            let folder = TempDir::new("fix-hint", &files);
             let mut run = bin()
                 .current_dir(&folder.0)
                 .args(args)
@@ -638,22 +651,28 @@ mod fix {
                 .unwrap();
             run.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
             let out = run.wait_with_output().unwrap();
-            stdout(&out)
-                .split_once("To let rowdiet make the edits")
-                .map_or(String::new(), |(_, hint)| hint.to_string())
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            let hint = stdout(&out).lines().find(|line| line.contains("let rowdiet"));
+            hint.unwrap_or_default().to_string()
         };
-        let file = ", if nothing in this file has run in production: --fix\n";
-        let after = ": --fix --after N, where N is the newest version that has run in production. If there is none, name \
-                     all files that have not run, and no others: --fix sees only these.\n";
+        let after = |version: u8| {
+            format!(
+                "If no migration after {version} has run in production, let rowdiet make the edits: --fix --after \
+                 {version}"
+            )
+        };
+        let none =
+            "If none of the checked migrations has run in production, let rowdiet make the edits: --fix --after none";
         for (args, hint) in [
-            (&["db/V1.sql"][..], file),
-            (&["db/V1.sql", "--after", "0"], file),
-            (&["db"], after),
-            // A check can begin at a version that is older than production.
-            (&["db", "--after", "0"], after),
-            (&["plain"], after),
-            // So does `db/*.sql`, which a shell turns into the names of all files.
-            (&["db/V1.sql", "plain/t.sql"], after),
+            (&["db"][..], after(1)),
+            (&["db", "--after", "0"], after(1)),
+            (&["db/V1.sql", "db/V2.sql"], after(1)),
+            // The older ones can have run, since rowdiet does not see them.
+            (&["db/V2.sql"], none.to_string()),
+            (&["db/V2.sql", "--after", "0"], after(0)),
+            (&["plain"], none.to_string()),
+            (&["plain/t.sql"], none.to_string()),
+            (&["db", "--format", "github"], after(1)),
         ] {
             assert_eq!(check(args, ""), hint, "{args:?}");
         }

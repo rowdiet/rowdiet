@@ -1,6 +1,6 @@
 use super::*;
 use crate::tests::analyze as check;
-use crate::{Config, SqlSource, analyze_sources};
+use crate::{Config, SqlSource, analyze_sources, fix_sources};
 
 #[test]
 fn a_finding_reads_like_an_instruction() {
@@ -215,6 +215,106 @@ fn a_clean_run_says_how_much_it_checked() {
     assert_eq!(report(Some("1")), "ok: 1 added column in 2 migrations after 1\n");
     assert_eq!(report(Some("2")), "ok: no columns to check in 1 migration after 2\n");
     assert_eq!(report(Some("3")), "ok: no migrations after 3\n");
+}
+
+/// The hint for these files, each with a table of its own. A `!` marks those with a wasteful one, a `!!` those with two,
+/// a `?` those whose columns an INSERT uses by position, and a `~` those with a warning.
+fn hint(files: &[&str], after: Option<&str>) -> String {
+    let source = |(number, file): (usize, &&str)| {
+        let wasteful = format!("CREATE TABLE t{number} (a boolean, b bigint, c boolean, d bigint);");
+        let name = file.trim_end_matches(['!', '?', '~']);
+        let sql = match &file[name.len()..] {
+            "!" => wasteful,
+            "!!" => wasteful.replace(" t", " u") + &wasteful,
+            "?" => wasteful + &format!("INSERT INTO t{number} VALUES (true, 1, true, 2);"),
+            "~" => format!("CREATE TABLE t{number} (a wat_type);"),
+            _ => String::new(),
+        };
+        SqlSource::new(name, sql)
+    };
+    let sources: Vec<SqlSource> = files.iter().enumerate().map(source).collect();
+    let config = Config {
+        after: after.map(|version| version.parse().unwrap()),
+        ..Config::default()
+    };
+    fix_hint(&analyze_sources(&sources, &config).unwrap(), "fix --after={}!")
+}
+
+#[test]
+fn the_edits_begin_in_front_of_the_first_finding() {
+    let after = |version: &str| {
+        format!(
+            "If no migration after {version} has run in production, let rowdiet make the edits: fix --after={version}!\n"
+        )
+    };
+    let none =
+        "If none of the checked migrations has run in production, let rowdiet make the edits: fix --after=none!\n";
+    let some = |version: &str| format!("If one has, give the newest version that has run instead of {version}.\n");
+    let by_hand = "If one has, make the edits by hand, and only in the files that have not run.\n";
+    for (files, start, expected) in [
+        (&["V1.sql", "V2.sql", "V3.sql!"][..], None, after("2")),
+        (
+            &["V3.sql!", "V10.sql!", "V2_5__x.sql"],
+            None,
+            after("2_5") + &some("2_5"),
+        ),
+        (&["V1.sql!", "V2.sql"], None, none.to_string()),
+        (&["V1.sql!", "V2.sql!"], None, none.to_string() + &some("none")),
+        // The same check has nothing left after the edits, or it names what is left.
+        (&["V1.sql", "V2.sql?", "V3.sql!"], None, after("1") + &some("1")),
+        // No later start gives an edit.
+        (&["V1.sql", "V2.sql!", "V3.sql?"], None, after("1")),
+        (&["V1.sql~", "V2.sql", "V3.sql!"], None, after("2")),
+        // The older migrations can be gone.
+        (&["V1.sql", "V142.sql!"], Some("133"), after("133")),
+        (&["V1.sql", "V137.sql", "V142.sql!"], Some("133"), after("137")),
+        // A start would leave out the file without a version.
+        (
+            &["V1.sql", "V2.sql!", "R__x.sql!"],
+            None,
+            none.to_string() + &some("none"),
+        ),
+        // No start works for these findings, so no version tells what has run.
+        (&["V1.sql", "R__x.sql!"], None, none.to_string() + by_hand),
+        (&["R__x.sql!", "R__y.sql!"], None, none.to_string() + by_hand),
+        (&["R__x.sql!!"], None, none.to_string()),
+        (&["a/V1.sql", "b/V1.sql", "b/V2.sql!"], None, none.to_string() + by_hand),
+        (
+            &["a/V1.sql!", "b/V1.sql!", "b/V2.sql!"],
+            None,
+            none.to_string() + by_hand,
+        ),
+        // Another file has a version, but a start there makes no edit.
+        (&["V1.sql~", "R__x.sql!"], None, none.to_string() + by_hand),
+        (&["V1.sql", "V3.sql?", "R__x.sql!"], None, none.to_string() + by_hand),
+        (&["V1.sql", "V2.sql?"], None, String::new()),
+        (&["V1.sql"], None, String::new()),
+    ] {
+        assert_eq!(hint(files, start), expected, "{files:?} {start:?}");
+    }
+}
+
+#[test]
+fn a_fix_says_what_it_has_done_and_what_is_left() {
+    let fix = |sql: &str| {
+        let fixed = fix_sources(&[SqlSource::new("V1.sql", sql)], &Config::default()).unwrap();
+        (edits(&fixed), by_hand(&fixed))
+    };
+    let other_code = "Code in other places that uses these columns by position (INSERT without column names, SELECT *) \
+                      needs the new order.\n";
+    let left = "What is left needs an edit by hand: something uses the columns by position, a comment, a comma or a \
+                second column of the same name is in the way, several statements add them, or they stand in a DO \
+                block, in a CREATE SCHEMA or in a file that is not UTF-8.\n";
+    let table = "CREATE TABLE t (a boolean, b bigint, c boolean, d bigint);\n";
+    let made = "fixed V1.sql:1: move c above b\n";
+    assert_eq!(fix(table), (format!("{made}{other_code}"), ""));
+    let by_position = table.replace(" t ", " u ") + "INSERT INTO u VALUES (true, 1, true, 2);\n";
+    assert_eq!(fix(&by_position), (String::new(), left));
+    assert_eq!(
+        fix(&(table.to_string() + &by_position)),
+        (format!("{made}{other_code}"), left)
+    );
+    assert_eq!(fix(""), (String::new(), ""));
 }
 
 #[test]

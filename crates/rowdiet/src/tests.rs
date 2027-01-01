@@ -13,7 +13,7 @@ fn a_file_that_is_no_longer_what_was_checked_stops_the_fix() {
     });
     let fix_all = || {
         let config = Config::default();
-        fix(analyze(&sources, &config).unwrap(), &sources, &config).unwrap_err()
+        fix(&sources, &config).unwrap_err()
     };
     std::fs::write(&files[1], table("v")).unwrap();
     let changed = fix_all();

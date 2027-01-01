@@ -21,8 +21,8 @@ series  →  split  →  extract  →  fold  →  layout  →  report  →  rend
 - `layout.rs` places columns in a row and finds a better order.
 - `report.rs` puts the better orders into words, and `fix.rs` into changes of the files.
 - `render.rs` prints the result, as text or as GitHub workflow commands. The CLI and the wasm module, and
-  whatever wraps them, show the same words because the core writes them. They only say how their setting for
-  the start is spelled.
+  whatever wraps them, show the same words because the core writes them. They only say how the user spells the
+  start and the command for the edits, and the module explains its second start.
 
 ## What is checked
 
@@ -218,14 +218,27 @@ the two marks around a region, such as `-- noqa: disable=all` and `-- noqa: enab
 After the edits `--fix` checks again and goes on until no edit is left, at most 100 times. A statement can have a second
 edit, and a later file that changes the table can ask for another order after the first one. `--fix` writes at the end,
 and only if each file that has to change is writable and still has the bytes that were checked. A folder needs
-`--after`, because without it nothing says which files have run.
+`--after`, because without it nothing says which files have run. `--after none` says that none has.
+
+A failed check names the command for the edits, with the newest version in front of all findings. So the same check
+passes after the edits, or it names what needs an edit by hand. In rare cases it finds something in an older file then,
+because a table can have another best order when the columns of a later file have moved. For a finding in a file without
+a version the command has `none`, because each start leaves out these files. Then it can change such an older file, too.
+The version is a proposal, so the sentence says what has to be true for it: no later migration has run, and for `none`
+no checked migration at all. A wrong version can change a file that has run, and Flyway stops at its checksum then. Git
+still has the old file.
+
+The loop is `fix_sources` in `rowdiet-core`, and it works in memory. The command and the build plugins only compare and
+write the files. A build plugin has a second start, `fix_after`, because its `after` is from the day when the project
+began to use rowdiet. Later migrations can have run since then. The edits cannot begin before `after`. The report says
+why the findings in between are still there, and how to leave them out of the check.
 
 In the JSON output, `byte_start` and `byte_end` of an `edit` count the bytes of the UTF-8 text. JavaScript and Java
 count in UTF-16, so there the edit belongs to the bytes of the file. A byte order mark counts too, and `TextDecoder` in
 JavaScript drops it by default. The edits of a file can be made in any order, because each one replaces a text by
 another of the same length. A program that makes them itself also has to check the files again after the edits,
-because a finding without an `edit` can have one then. Before it writes, it has to make sure that nobody has changed
-the files.
+because a finding without an `edit` can have one then. `fix_sources` does that, and the WebAssembly module offers it as
+`fix_after`. Before a program writes, it has to make sure that nobody has changed the files.
 
 The order also decides some names and values. Postgres numbers the constraints that would have the same name, for
 example two `CHECK`s without a name that use several columns (`t_check`, then `t_check1`), and defaults that share a

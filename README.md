@@ -31,7 +31,8 @@ db/migration/V3__account_limits.sql:1: the columns added to account waste about 
 Postgres pads columns to align them, so their order changes the size of the rows (https://rowdiet.dev). Reordering is free until the migration has run in production.
 To keep an order, add a comment to the statement: -- rowdiet:ignore <reason>
 If these migrations have run in production already, leave them out: --after 3
-To let rowdiet make the edits: --fix --after N, where N is the newest version that has run in production. If there is none, name all files that have not run, and no others: --fix sees only these.
+If no migration after 1 has run in production, let rowdiet make the edits: --fix --after 1
+If one has, give the newest version that has run instead of 1.
 ```
 
 Try it in your browser at [rowdiet.dev](https://rowdiet.dev). The page runs the same engine as
@@ -91,8 +92,11 @@ ok: 1 new table in 1 migration after 140
 directly above it moves along.
 
 A migration that has run must not change. So give `--after` the newest version that has run in production, even if
-your daily check starts at an older one. If there is no such version, name all files that have not run, and no others.
-rowdiet sees only these files, so it can miss SQL in the others that uses the columns by position.
+your daily check starts at an older one. If no migration has run yet, write `--after none`. The report of a check
+proposes the options for its findings. You can add them to the same command, because the last `--after` counts.
+
+You can also name single files, and then `--after` is optional. rowdiet sees only these files, so it can miss SQL in the
+others that uses the columns by position.
 
 Some edits are left to you, and the report still names them. SQL in your files can use the columns by position, a
 comment or a comma can be in the way, or several statements or a `DO` block can add the columns.

@@ -37,7 +37,7 @@ mod split;
 mod version;
 
 pub use catalog::parse_assume_spec;
-pub use fix::Edit;
+pub use fix::{Edit, Fixed, fix_sources};
 pub use fold::{Note, NoteKind, Origin};
 pub use layout::{Align, ColumnKind, Tier};
 pub use report::{Analysis, Checked, ColumnReport, Finding, OrderStats, TableReport};
@@ -134,9 +134,10 @@ pub fn analyze_sources(sources: &[SqlSource], config: &Config) -> Result<Analysi
     let warned = folded.warned.clone();
     let mut analysis = Analysis::of(folded, &uses, &series.migrations, checked, config.after.clone());
     if series.has_one_sequence() {
-        let findings = analysis.findings.iter().map(|finding| &finding.origin.source);
-        let versions = findings.chain(&warned).filter_map(|source| Version::of_path(source));
-        analysis.clean_after = versions.max();
+        let warned = warned.iter().map(|source| Version::of_path(source));
+        analysis.clean_after = analysis.versions().chain(warned).max().flatten();
+        let first = analysis.versions().min().flatten();
+        analysis.edits_after = first.and_then(|first| series.version_before(&first).max(config.after.clone()));
     }
     Ok(analysis)
 }

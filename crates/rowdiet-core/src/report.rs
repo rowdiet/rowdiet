@@ -22,6 +22,10 @@ pub struct Analysis {
     /// have run already. None when they have no versions, or when two folders use the same version, because each
     /// of them counts on its own then.
     pub clean_after: Option<Version>,
+    /// The newest version in front of all findings, but not before [`after`](Self::after). None when there is none,
+    /// when a finding has no version, or when two folders use the same version.
+    #[serde(skip)]
+    pub(crate) edits_after: Option<Version>,
     /// One report per table as it stands after the last migration, in creation order.
     pub tables: Vec<TableReport>,
     /// What limits the analysis, and context, in encounter order.
@@ -32,6 +36,12 @@ impl Analysis {
     /// Nothing to change, and nothing that rowdiet could not read.
     pub fn is_clean(&self) -> bool {
         self.findings.is_empty() && !self.notes.iter().any(|note| note.warning)
+    }
+
+    /// The version of each finding. None comes before all versions.
+    pub(crate) fn versions(&self) -> impl Iterator<Item = Option<Version>> {
+        let findings = self.findings.iter();
+        findings.map(|finding| Version::of_path(&finding.origin.source))
     }
 
     pub(crate) fn of(
@@ -59,6 +69,7 @@ impl Analysis {
             },
             after,
             clean_after: None,
+            edits_after: None,
             tables: folded.tables.into_iter().map(build).collect(),
             notes: folded.notes,
         }
