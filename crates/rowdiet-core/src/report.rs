@@ -2,6 +2,8 @@
 
 use crate::fold::{Addition, Folded, FoldedColumn, FoldedTable, Note, Origin};
 use crate::layout::{self, ColumnKind, Move, Offsets, Place, Reorder, SAMPLE_ROWS, Tier};
+use crate::positional::{Line, NAMED, Places, Uses};
+use crate::series::Migration;
 use crate::version::Version;
 
 /// The complete result of one analysis run. Prints as the text report.
@@ -30,15 +32,25 @@ impl Analysis {
         self.findings.is_empty() && !self.notes.iter().any(|note| note.warning)
     }
 
-    pub(crate) fn of(folded: Folded, migrations: usize, after: Option<Version>) -> Self {
+    pub(crate) fn of(
+        folded: Folded,
+        uses: &Uses,
+        series: &[Migration],
+        checked: usize,
+        after: Option<Version>,
+    ) -> Self {
         let (tables, columns): (Vec<&Addition>, Vec<&Addition>) = folded
             .additions
             .iter()
             .partition(|addition| addition.place == Place::NewTable);
         Self {
-            findings: folded.additions.iter().filter_map(Finding::of).collect(),
+            findings: folded
+                .additions
+                .iter()
+                .filter_map(|addition| Finding::of(addition, uses, series))
+                .collect(),
             checked: Checked {
-                migrations,
+                migrations: checked,
                 tables: tables.len(),
                 columns: columns.iter().map(|addition| addition.columns.len()).sum(),
             },
@@ -81,14 +93,15 @@ pub struct Finding {
 }
 
 impl Finding {
-    pub(crate) fn of(addition: &Addition) -> Option<Self> {
+    pub(crate) fn of(addition: &Addition, uses: &Uses, series: &[Migration]) -> Option<Self> {
         let better = addition.better.as_ref()?;
+        let uses = uses.of(&addition.table);
         Some(Self {
             origin: addition.origin.clone(),
             table: addition.table.clone(),
             added: addition.place != Place::NewTable,
             bytes_per_row: per_row(better.saved),
-            fix: fix(addition, better),
+            fix: fix(addition, better) + &places_to_check(&uses, series, &addition.origin.source),
             order: better
                 .order
                 .iter()
@@ -124,28 +137,23 @@ fn fix(addition: &Addition, better: &Reorder) -> String {
         }
     };
     let steps: Vec<String> = better.moves.iter().map(step).collect();
-    format!("{}{}", steps.join("; "), adapt(addition))
+    steps.join("; ")
 }
 
-/// The statements that would mix up the columns after the edit.
-fn adapt(addition: &Addition) -> String {
-    const NAMED: usize = 3;
-    let uses = &addition.used_by_position;
+/// The places that can mix up the columns after the edit. Those in the file of the finding come without its name.
+fn places_to_check(uses: &Places, series: &[Migration], source: &str) -> String {
     if uses.is_empty() {
         return String::new();
     }
-    let mut places: Vec<String> = uses
-        .iter()
-        .take(NAMED)
-        .map(|(part, statement)| match statement.source == addition.origin.source {
-            true => format!("the {part} at line {}", statement.line),
-            false => format!("the {part} at {statement}"),
-        })
-        .collect();
+    let place = |(&(migration, line), part): (&Line, &&str)| match &series[migration].source.name {
+        name if name == source => format!("the {part} at line {line}"),
+        name => format!("the {part} at {name}:{line}"),
+    };
+    let mut places: Vec<String> = uses.iter().take(NAMED).map(place).collect();
     if uses.len() > NAMED {
-        places.push(format!("{} more", uses.len() - NAMED));
+        places.push("and more".to_string());
     }
-    format!("; then name the columns in their old order in {}", places.join(", "))
+    format!("; then check what uses the columns by position: {}", places.join(", "))
 }
 
 /// One table's full analysis: identity, provenance, per-column layout, and what the best order

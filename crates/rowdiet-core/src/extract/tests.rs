@@ -1,55 +1,5 @@
 use super::*;
 
-#[test]
-fn some_statements_use_columns_by_position() {
-    let uses = |sql: &str| {
-        let (start, uses) = used_by_position(sql).unwrap_or_default();
-        let uses: Vec<String> = uses
-            .iter()
-            .map(|(part, table)| format!("{part} {}", table.display))
-            .collect();
-        (start, uses.join(", "))
-    };
-    for (sql, expected) in [
-        ("INSERT INTO s.T VALUES (1)", "INSERT s.T"),
-        ("insert into s.T values(1)", "INSERT s.T"),
-        ("INSERT INTO s.T AS new VALUES (1)", "INSERT s.T"),
-        ("INSERT INTO s.T OVERRIDING SYSTEM VALUE VALUES (1)", "INSERT s.T"),
-        ("INSERT INTO s.T SELECT 1", "INSERT s.T"),
-        ("INSERT INTO s.T TABLE old", "INSERT s.T"),
-        ("INSERT INTO s.T WITH x AS (SELECT 1) SELECT * FROM x", "INSERT s.T"),
-        ("COPY s.T FROM stdin", "COPY s.T"),
-        ("COPY s.T FROM '/tmp/t.csv' WITH (FORMAT csv)", "COPY s.T"),
-        (
-            "INSERT INTO s.T(SELECT DISTINCT * FROM old WHERE a)",
-            "INSERT and the SELECT * s.T, INSERT and the SELECT * old",
-        ),
-        ("INSERT INTO s.T SELECT * FROM s.T", "INSERT and the SELECT * s.T"),
-        ("INSERT INTO s.T (a) SELECT * FROM old", "SELECT * old"),
-        ("INSERT INTO s.T (a) VALUES (1)", ""),
-        ("INSERT INTO s.T(a, b) SELECT 1, 2", ""),
-        ("INSERT INTO s.T (a) SELECT count(*) FROM old", ""),
-        ("INSERT INTO s.T (a) SELECT * - 1 FROM old", ""),
-        ("INSERT INTO s.T (a) VALUES (1) RETURNING (SELECT * FROM old)", ""),
-        ("INSERT INTO s.T AS new (a) VALUES (1)", ""),
-        ("INSERT INTO s.T DEFAULT VALUES", ""),
-        ("COPY s.T (a) FROM stdin", ""),
-        ("COPY s.T TO stdout", ""),
-        ("COPY (SELECT a FROM s.T) TO stdout", ""),
-    ] {
-        assert_eq!(uses(sql), (0, expected.to_string()), "{sql}");
-        let behind_a_query = format!("WITH x AS (SELECT 1) {sql}");
-        assert_eq!(uses(&behind_a_query), (21, expected.to_string()), "{sql}");
-    }
-    for sql in [
-        "SELECT 'INSERT INTO s.T VALUES (1)'",
-        "UPDATE s.T SET a = 1",
-        "GRANT INSERT ON s.T TO app",
-    ] {
-        assert_eq!(uses(sql).1, "", "{sql}");
-    }
-}
-
 mod sniffing {
     use super::*;
 

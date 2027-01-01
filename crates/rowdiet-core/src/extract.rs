@@ -190,44 +190,8 @@ pub fn sniff(text: &str) -> Option<Sniff> {
     find_words(text, &["create", "alter"]).find_map(|start| sniff_table(&text[start..]))
 }
 
-/// Where an INSERT or a COPY begins, and the tables whose columns it uses by position, each behind the parts
-/// that need column names: the table that it fills without them, and the one behind its `SELECT * FROM`.
-pub(crate) fn used_by_position(text: &str) -> Option<(usize, Vec<(&'static str, RawName)>)> {
-    let start = find_words(text, &["insert", "copy"]).next()?;
-    let mut words = words(&text[start..]);
-    let copies = is(words.next()?, &["copy"]);
-    let filled = words.find(|word| !is(word, &["into"]))?;
-    let behind = match words.next()? {
-        alias if is(alias, &["as"]) => words.nth(1)?,
-        word => word,
-    };
-    let nameless = match copies {
-        true => is(behind, &["from"]),
-        false => is(behind, &["values", "select", "with", "table", "overriding"]),
-    };
-    let read = read_whole(std::iter::once(behind).chain(words));
-    let part = match (nameless, read) {
-        _ if copies => "COPY",
-        (true, None) => "INSERT",
-        // One table can be a copy of the other, and then both get the new order.
-        (true, Some(_)) => "INSERT and the SELECT *",
-        (false, _) => "SELECT *",
-    };
-    let mut tables: Vec<&str> = [nameless.then_some(filled), read].into_iter().flatten().collect();
-    tables.dedup();
-    let uses = tables.into_iter().map(|table| (part, written_name(table)));
-    Some((start, uses.collect()))
-}
-
-/// The table behind a `SELECT * FROM`.
-fn read_whole<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    let first = words.find(|word| is(word, &["values", "select"]))?;
-    let mut columns = words.skip_while(|word| is(word, &["all", "distinct"]));
-    let whole = is(first, &["select"]) && columns.next()? == "*" && is(columns.next()?, &["from"]);
-    columns.next().filter(|_| whole)
-}
-
-fn is(word: &str, any: &[&str]) -> bool {
+/// Whether a word is one of these, in any case.
+pub(crate) fn is(word: &str, any: &[&str]) -> bool {
     any.iter().any(|other| word.eq_ignore_ascii_case(other))
 }
 

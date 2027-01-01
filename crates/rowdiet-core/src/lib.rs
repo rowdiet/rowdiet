@@ -28,6 +28,7 @@ mod extract_pgq;
 mod fold;
 pub mod fs;
 mod layout;
+mod positional;
 pub mod render;
 mod report;
 mod series;
@@ -40,6 +41,7 @@ pub use layout::{Align, ColumnKind, Tier};
 pub use report::{Analysis, Checked, ColumnReport, Finding, OrderStats, TableReport};
 pub use version::Version;
 
+use positional::Uses;
 use series::Series;
 use std::collections::BTreeMap;
 
@@ -113,8 +115,9 @@ pub fn analyze_sources(sources: &[SqlSource], config: &Config) -> Result<Analysi
         series.can_start_after(after)?;
     }
     let mut folder = fold::Folder::new(config.assume.clone());
+    let mut uses = Uses::default();
     let mut checked = 0;
-    for migration in &series.migrations {
+    for (number, migration) in series.migrations.iter().enumerate() {
         let new = match (&config.after, &migration.version) {
             (Some(after), Some(version)) => version > after,
             (Some(_), None) => false,
@@ -122,12 +125,12 @@ pub fn analyze_sources(sources: &[SqlSource], config: &Config) -> Result<Analysi
         };
         checked += usize::from(new);
         folder.start_migration(new);
-        replay(&mut folder, migration.source);
+        replay(&mut folder, &mut uses, number, migration.source);
         folder.end_migration();
     }
     let folded = folder.finish();
     let warned = folded.warned.clone();
-    let mut analysis = Analysis::of(folded, checked, config.after.clone());
+    let mut analysis = Analysis::of(folded, &uses, &series.migrations, checked, config.after.clone());
     if series.has_one_sequence() {
         let findings = analysis.findings.iter().map(|finding| &finding.origin.source);
         let versions = findings.chain(&warned).filter_map(|source| Version::of_path(source));
@@ -139,8 +142,9 @@ pub fn analyze_sources(sources: &[SqlSource], config: &Config) -> Result<Analysi
 /// A statement without any of these words changes no table.
 const DDL: [&str; 3] = ["create", "alter", "drop"];
 
-fn replay(folder: &mut fold::Folder, source: &SqlSource) {
+fn replay(folder: &mut fold::Folder, uses: &mut Uses, number: usize, source: &SqlSource) {
     for statement in split::split(&source.sql) {
+        uses.read(&statement.text, (number, statement.line));
         let origin = Origin {
             source: source.name.clone(),
             line: statement.line,
@@ -151,9 +155,6 @@ fn replay(folder: &mut fold::Folder, source: &SqlSource) {
         }
         // A migration can hold megabytes of rows, so an INSERT goes without a parse.
         if split::find_words(&statement.text, &DDL).next().is_none() {
-            if let Some((start, uses)) = extract::used_by_position(&statement.text) {
-                folder.used_by_position(&uses, &origin.behind(&statement.text[..start]));
-            }
             continue;
         }
         match extract_pgq::extract(&statement.text) {
@@ -186,11 +187,7 @@ fn scan_do_block(folder: &mut fold::Folder, statement: &split::RawStatement, ori
         };
         let at = |start: usize| origin.behind(&fragment.text[..start]);
         match scan_fragment(&fragment.text) {
-            FragmentOutcome::NoDdl => {
-                if let Some((start, uses)) = extract::used_by_position(&fragment.text) {
-                    folder.used_by_position(&uses, &at(start));
-                }
-            }
+            FragmentOutcome::NoDdl => {}
             FragmentOutcome::Ops { ops, start } => {
                 for op in ops {
                     folder.apply_conditional(op, &at(start), ignored);
