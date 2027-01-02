@@ -1,6 +1,6 @@
-use super::is_right;
+use super::{fix_sources, is_right};
 use crate::tests::analyze;
-use crate::{Analysis, Config, SqlSource, analyze_sources};
+use crate::{Analysis, Config, Finding, SqlSource, analyze_sources};
 
 mod property;
 
@@ -734,4 +734,68 @@ fn an_edit_belongs_to_its_source() {
         "ADD b bigint, ADD c boolean"
     );
     assert_eq!(edit.text, "ADD c boolean, ADD b bigint");
+}
+
+/// A later migration changes the table, so its second edit comes after the first one.
+#[test]
+fn a_run_goes_on_until_no_edit_is_left() {
+    let old = "CREATE TABLE old (a boolean, b bigint, c boolean, d bigint);";
+    let new = "CREATE TABLE new (\n  a boolean,\n  b bigint,\n  c text,\n  d bigint,\n  e int\n);";
+    let drop = "ALTER TABLE new DROP COLUMN b;";
+    let last = "CREATE TABLE last (a boolean, b bigint, c boolean, d bigint);";
+    let sources = [("V4.sql", last), ("V3.sql", drop), ("V1.sql", old), ("V2.sql", new)];
+    let sources = sources.map(|(name, sql)| SqlSource::new(name, sql));
+    let config = Config {
+        after: Some("1".parse().unwrap()),
+        ..Config::default()
+    };
+    let fixed = fix_sources(&sources, &config).unwrap();
+    let made: Vec<String> = fixed.made.iter().map(|f| format!("{}: {}", f.origin, f.fix)).collect();
+    assert_eq!(
+        made,
+        [
+            "V2.sql:1: move e above d",
+            "V4.sql:1: move c above b",
+            "V2.sql:1: move b above d"
+        ]
+    );
+    let sql: Vec<&str> = fixed.sources.iter().map(|source| source.sql.as_str()).collect();
+    let new = "CREATE TABLE new (\n  a boolean,\n  c text,\n  e int,\n  b bigint,\n  d bigint\n);";
+    let last = "CREATE TABLE last (a boolean, c boolean, b bigint, d bigint);";
+    assert_eq!(sql, [last, drop, old, new]);
+    assert_eq!(fixed.analysis, analyze_sources(&fixed.sources, &config).unwrap());
+    assert_eq!(fixed.analysis.findings, []);
+}
+
+/// An edit can give an older table another best order, and a migration that has run must not change.
+#[test]
+fn a_run_changes_an_older_file_only_if_it_has_not_run() {
+    let table = "CREATE TABLE t (a date, b boolean, c bigint, d bigint, e boolean, f integer, g boolean, h uuid);";
+    let more = "ALTER TABLE t ADD i integer, ADD j timestamptz, ADD k numeric, ADD l date;";
+    let sources = [SqlSource::new("V1.sql", table), SqlSource::new("V2.sql", more)];
+    let places = |findings: &[Finding]| -> Vec<String> { findings.iter().map(|f| f.origin.to_string()).collect() };
+    let config = |after: Option<&str>| Config {
+        after: after.map(|version| version.parse().unwrap()),
+        ..Config::default()
+    };
+    let check = analyze_sources(&sources, &config(None)).unwrap();
+    assert_eq!(places(&check.findings), ["V2.sql:1"]);
+    for (after, expected) in [(None, &["V2.sql:1", "V1.sql:1"][..]), (Some("1"), &["V2.sql:1"])] {
+        let fixed = fix_sources(&sources, &config(after)).unwrap();
+        assert_eq!(places(&fixed.made), expected, "{after:?}");
+    }
+}
+
+/// The name of a finding would stand for both.
+#[test]
+fn a_run_needs_a_name_for_each_source() {
+    let table = |name: &str, columns: &str| SqlSource::new(name, format!("CREATE TABLE t ({columns});"));
+    let wasteful = "a boolean, b bigint, c boolean, d bigint";
+    let twins = [
+        table("x.sql", "a int"),
+        table("y.sql", "a int"),
+        table("x.sql", wasteful),
+    ];
+    let error = fix_sources(&twins, &Config::default()).unwrap_err();
+    assert_eq!(error.to_string(), "two sources have the name x.sql");
 }

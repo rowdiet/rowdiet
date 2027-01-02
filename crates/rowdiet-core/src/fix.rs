@@ -1,4 +1,4 @@
-//! The edit of a finding, as a change to the bytes of its source.
+//! The edit of a finding, as a change to the bytes of its source, and the run that makes them all.
 
 use crate::extract::{DdlOp, RawColumn, is};
 use crate::extract_pgq::extract;
@@ -6,6 +6,7 @@ use crate::fold::{Addition, FoldedColumn};
 use crate::layout::{Move, Reorder};
 use crate::series::Migration;
 use crate::split::{COMMENT, mask};
+use crate::{Analysis, Config, Error, Finding, SqlSource, analyze_sources};
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -21,6 +22,57 @@ pub struct Edit {
     pub byte_end: usize,
     /// What replaces the text in between: the same bytes in another order.
     pub text: String,
+}
+
+/// What [`fix_sources`] has done.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Fixed {
+    /// The sources with the edits made, in the order in which they came.
+    pub sources: Vec<SqlSource>,
+    /// The findings whose edits were made, in the order of the edits.
+    pub made: Vec<Finding>,
+    /// The check of the new sources. What it still finds needs an edit by hand, or another run after 100 rounds.
+    pub analysis: Analysis,
+}
+
+/// Makes the [`Edit`] of each finding and checks again, until no edit is left, for at most 100 rounds. It works in
+/// memory, so the caller writes the sources that have changed. With [`Config::after`] it leaves the older migrations
+/// alone.
+///
+/// # Errors
+///
+/// Those of [`analyze_sources`]. Also when two sources have the same name, because the name says where an edit belongs.
+pub fn fix_sources(sources: &[SqlSource], config: &Config) -> Result<Fixed, Error> {
+    let mut names = BTreeSet::new();
+    if let Some(twin) = sources.iter().find(|source| !names.insert(&source.name)) {
+        return Err(Error(format!("two sources have the name {}", twin.name)));
+    }
+    let mut sources = sources.to_vec();
+    let mut made: Vec<Finding> = Vec::new();
+    let mut analysis = analyze_sources(&sources, config)?;
+    // A statement gets one edit at a time, and an edit can ask for another one when a later migration changes the
+    // table. No table is known to go in circles, and the limit is there in case one does. A table that a hundred later
+    // migrations change can need another run.
+    for _ in 0..100 {
+        let before = made.len();
+        for finding in &analysis.findings {
+            let source = sources.iter_mut().find(|source| source.name == finding.origin.source);
+            if let (Some(edit), Some(source)) = (&finding.edit, source) {
+                source.sql.replace_range(edit.byte_start..edit.byte_end, &edit.text);
+                made.push(finding.clone());
+            }
+        }
+        if made.len() == before {
+            break;
+        }
+        analysis = analyze_sources(&sources, config)?;
+    }
+    Ok(Fixed {
+        sources,
+        made,
+        analysis,
+    })
 }
 
 /// A column with its type, a constraint, or a command of an ALTER TABLE.
